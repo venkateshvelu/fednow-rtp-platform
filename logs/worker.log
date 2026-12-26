@@ -1,0 +1,5 @@
+{"time":"2026-12-26T10:35:15.25264-05:00","level":"INFO","msg":"postgres_connected","service":"worker","target":"localhost:5432/fednow_rtp"}
+{"time":"2026-12-26T10:35:15.506184-05:00","level":"DEBUG","msg":"broker_subscribe","service":"worker","broker":"rabbitmq","queue":"payments.notifications"}
+{"time":"2026-12-26T10:35:15.60543-05:00","level":"INFO","msg":"temporal worker started","service":"worker","task_queue":"FEDNOW_RTP_TASK_QUEUE"}
+{"time":"2026-12-26T10:36:53.513855-05:00","level":"DEBUG","msg":"broker_consume","service":"worker","broker":"rabbitmq","queue":"payments.notifications","msg_id":"NOTIF:fee08c35-e03f-44da-80b9-50946750ef2f","uetr":"fee08c35-e03f-44da-80b9-50946750ef2f","attempt":1}
+{"time":"2026-12-26T10:36:53.514342-05:00","level":"INFO","msg":"notification_consumed","service":"worker","id":"NOTIF:fee08c35-e03f-44da-80b9-50946750ef2f","uetr":"fee08c35-e03f-44da-80b9-50946750ef2f"}

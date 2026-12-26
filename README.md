@@ -6,7 +6,7 @@ Complete local runnable implementation aligned with the Bank FedNow & TCH RTP BR
 
 | Service | Default Port | Responsibility |
 |---|---|---|
-| `channel-api` | `:8080` | Unified REST API for `pain.001`, inbound `pacs.008` (JSON/XML), RfP (`pain.013`/`pain.014`/`camt.055`), Returns (`pacs.004`), Recalls/RFI (`camt.056`/`camt.029`/`camt.026`/`camt.028`), `pacs.028`, Liquidity/Recon (`camt.052`/`camt.053`/`camt.054`/`pacs.009`), Network Health (`admi.004`), Pre-validation, Alias Lookup, Disputes & Audit |
+| `channel-api` | `:8080` | Unified REST API for `pain.001`, inbound `pacs.008` (JSON/XML), RfP (`pain.013`/`pain.014`/`camt.055`), Returns (`pacs.004`), Recalls/RFI (`camt.056`/`camt.029`/`camt.026`/`camt.028`), `pacs.028`, Liquidity/Recon (`camt.052`/`camt.053`/`camt.054`/`pacs.009`), Network Health (`admi.004`), Pre-validation, Alias Lookup, Disputes, Audit & **embedded Observability Dashboard** (`/dashboard`) |
 | `enrichment-api` | `:8081` | Participant directory cache & sync, smart rail selection (FedNow vs. RTP), $10M cap + Consumer/SMB/Corporate tier limits, alias/proxy resolution |
 | `screening-api` | `:8082` | Real-time OFAC/SDN sanctions screening, AML/BSA flagging, fraud scoring (deterministic hooks) |
 | `ledger-api` | `:8083` | Core posting / shadow memo-ledger with atomic memo-hold, hard-post, release/reversal, inbound credit, return debit, GL entries, strict idempotency |
@@ -24,6 +24,7 @@ Complete local runnable implementation aligned with the Bank FedNow & TCH RTP BR
 cp .env.example .env
 make up
 ```
+- **Observability Dashboard**: http://localhost:8080/dashboard (`/` redirects here)
 - **RabbitMQ Management UI**: http://localhost:15672 (`guest` / `guest`)
 - **Temporal Web UI**: http://localhost:8088
 - **Postgres**: `localhost:5432` (`payments` / `payments`, DB: `fednow_rtp`)
@@ -36,6 +37,7 @@ make sit
 ```
 
 ### 4. Run Services Locally (separate terminals)
+Each service automatically loads `.env`, retries Postgres connection up to 5 times with backoff, and prints a clear startup banner showing **exact storage mode** (`POSTGRES CONNECTED: <host>/<db>` vs `IN-MEMORY FALLBACK: <reason>`), RabbitMQ status, Temporal status, log level, and log file path (passwords are never logged).
 ```bash
 go run ./cmd/enrichment-api
 go run ./cmd/screening-api
@@ -44,6 +46,29 @@ go run ./cmd/network-gateway
 go run ./cmd/channel-api
 go run ./cmd/worker
 ```
+
+## Observability Dashboard, Logs & Postgres Verification
+
+- **Dashboard UI**: Open **http://localhost:8080/dashboard** to see:
+  - Live **Postgres / RabbitMQ / Temporal** status bar + storage mode (`POSTGRES` vs `IN-MEMORY`) and live DB table row counts.
+  - **Payment Flow Visualizer**: click any payment (`end_to_end_id` / `uetr`) to inspect every touch point step by step with status color coding, latency (ms), timestamps, and expandable payload/error details.
+  - **Live Touch-Point Debug Log Feed**: filterable by `end_to_end_id`, `uetr`, `service`, `level`, and `touchpoint`, with a 2-second auto-refresh toggle.
+- **Read-Only Observability API**:
+  - `GET /api/v1/observability/health`
+  - `GET /api/v1/observability/events?end_to_end_id=...&uetr=...&service=...&level=...&touchpoint=...&limit=100`
+  - `GET /api/v1/observability/payments?limit=50`
+  - `GET /api/v1/observability/payments/{end_to_end_id}/flow`
+- **Structured Debug Logs**:
+  - Controlled via `LOG_LEVEL=debug` (default `debug`) and `LOG_DIR=./logs`.
+  - JSON logs are teed to **both** stdout (your VS Code terminal) **and** `./logs/<service>.log`.
+  - Correlation fields (`trace_id`, `uetr`, `msg_id`, `instr_id`, `end_to_end_id`, `idempotency_key`) are propagated across HTTP headers and recorded in the `payment_touchpoints` table.
+- **Postgres Persistence & `REQUIRE_POSTGRES`**:
+  - `USE_IN_MEMORY_STORE` now defaults to `false` (attempts Postgres automatically).
+  - Set `REQUIRE_POSTGRES=true` (recommended in `.env` for local Docker dev) to **fail fast on startup** instead of falling back to in-memory storage if Postgres is unreachable.
+  - Inspect live Postgres table row counts anytime with:
+    ```bash
+    make db-check
+    ```
 
 ## Seeded Test Data
 
@@ -83,6 +108,12 @@ curl -sS -X POST http://localhost:8080/api/v1/payments \
   }' | jq .
 ```
 
+### Check Observability Flow & Table Counts
+```bash
+curl -sS http://localhost:8080/api/v1/observability/health | jq .
+curl -sS http://localhost:8080/api/v1/observability/payments/E2E-DEMO-001/flow | jq .
+```
+
 ### Inbound `pacs.008` Receive (JSON)
 ```bash
 curl -sS -X POST http://localhost:8080/api/v1/inbound/pacs008 \
@@ -118,5 +149,4 @@ curl -sS -X POST http://localhost:8080/api/v1/rfp \
 ```bash
 curl -sS http://localhost:8080/api/v1/health/network | jq .
 curl -sS "http://localhost:8080/api/v1/prevalidate?rtn=026009593&account=12345" | jq .
-curl -sS "http://localhost:8080/api/v1/alias?alias=alice@example.com" | jq .
 ```

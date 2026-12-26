@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bank/fednow-rtp-platform/internal/middleware"
 	"github.com/bank/fednow-rtp-platform/internal/services/enrichment"
 	"github.com/bank/fednow-rtp-platform/internal/services/ledger"
 	"github.com/bank/fednow-rtp-platform/internal/services/screening"
@@ -43,6 +44,27 @@ func NewPlatformClients(enrichURL, screenURL, ledgerURL, gwURL string) *Platform
 	}
 }
 
+func injectCorrelationHeaders(ctx context.Context, req *http.Request) {
+	if v := middleware.TraceIDFromContext(ctx); v != "" && req.Header.Get("X-Trace-ID") == "" {
+		req.Header.Set("X-Trace-ID", v)
+	}
+	if v := middleware.UETRFromContext(ctx); v != "" && req.Header.Get("X-UETR") == "" {
+		req.Header.Set("X-UETR", v)
+	}
+	if v := middleware.MsgIDFromContext(ctx); v != "" && req.Header.Get("X-Msg-Id") == "" {
+		req.Header.Set("X-Msg-Id", v)
+	}
+	if v := middleware.InstrIDFromContext(ctx); v != "" && req.Header.Get("X-Instr-Id") == "" {
+		req.Header.Set("X-Instr-Id", v)
+	}
+	if v := middleware.EndToEndIDFromContext(ctx); v != "" && req.Header.Get("X-End-To-End-Id") == "" {
+		req.Header.Set("X-End-To-End-Id", v)
+	}
+	if v := middleware.IdempotencyKeyFromContext(ctx); v != "" && req.Header.Get("Idempotency-Key") == "" {
+		req.Header.Set("Idempotency-Key", v)
+	}
+}
+
 func (c *PlatformClients) postJSON(ctx context.Context, url string, reqBody any, respBody any, headers map[string]string, retry5xx bool) (int, error) {
 	b, err := json.Marshal(reqBody)
 	if err != nil {
@@ -65,6 +87,7 @@ func (c *PlatformClients) postJSON(ctx context.Context, url string, reqBody any,
 				req.Header.Set(k, v)
 			}
 		}
+		injectCorrelationHeaders(ctx, req)
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
 			lastErr = err
@@ -184,6 +207,7 @@ func (c *PlatformClients) Echo(ctx context.Context, rail iso20022.Rail) (iso2002
 	if err != nil {
 		return evt, err
 	}
+	injectCorrelationHeaders(ctx, req)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return evt, err

@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FedNow &amp; TCH RTP — Observability Dashboard</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #0b1220; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --info: #60a5fa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--border); background: #0b1220; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .badge { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+  .container { padding: 16px 20px; display: grid; gap: 16px; }
+  .counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+  .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .kpi .val { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .card-head { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #162033; }
+  .card-head h2 { margin: 0; font-size: 14px; }
+  .card-body { padding: 12px 14px; max-height: 440px; overflow: auto; }
+  .pmt-item { padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; cursor: pointer; background: var(--panel2); transition: border-color 0.15s; }
+  .pmt-item:hover, .pmt-item.active { border-color: var(--accent); }
+  .pmt-top { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; }
+  .pmt-sub { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+  .pill { font-size: 10px; padding: 2px 7px; border-radius: 6px; font-weight: 600; text-transform: uppercase; }
+  .pill.OK, .pill.PASS, .pill.SETTLED, .pill.ACSC { background: rgba(34,197,94,0.18); color: #86efac; }
+  .pill.WARN, .pill.HOLD, .pill.SCREENING_HOLD, .pill.RETRY, .pill.PENDING_INVESTIGATION, .pill.MISS, .pill.HIT { background: rgba(245,158,11,0.2); color: #fcd34d; }
+  .pill.ERROR, .pill.REJECTED, .pill.FAILED, .pill.BLOCK_HIT, .pill.TIMEOUT { background: rgba(239,68,68,0.2); color: #fca5a5; }
+  .pill.INFO, .pill.DEBUG { background: rgba(96,165,250,0.18); color: #93c5fd; }
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; }
+  .step { min-width: 175px; max-width: 220px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; position: relative; }
+  .step.ok { border-left: 4px solid var(--ok); }
+  .step.warn { border-left: 4px solid var(--warn); }
+  .step.err { border-left: 4px solid var(--err); }
+  .step-title { font-size: 12px; font-weight: 600; }
+  .step-svc { font-size: 11px; color: var(--accent); margin-top: 2px; }
+  .step-meta { font-size: 10px; color: var(--muted); margin-top: 6px; }
+  .step-sum { font-size: 11px; margin-top: 6px; color: #cbd5e1; }
+  details { margin-top: 6px; font-size: 10px; }
+  details pre { background: #020617; padding: 6px; border-radius: 6px; overflow: auto; max-height: 150px; margin: 4px 0 0; color: #93c5fd; }
+  .arrow { display: flex; align-items: center; color: var(--muted); font-size: 18px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; font-size: 12px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; position: sticky; top: 0; background: #162033; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 16px 0; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>FedNow &amp; TCH RTP — Observability Dashboard</h1>
+    <div style="font-size:11px;color:var(--muted);margin-top:2px;">Live storage status, visual payment flow tracker &amp; touch-point debug logs</div>
+  </div>
+  <div class="badges" id="statusBadges">
+    <span class="badge"><span class="dot"></span>Loading...</span>
+  </div>
+</header>
+
+<div class="container">
+  <div class="counts" id="kpiCounts"></div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="card-head">
+        <h2>Recent Payments</h2>
+        <button onclick="refreshAll()">Refresh</button>
+      </div>
+      <div class="card-body" id="paymentsList">
+        <div class="empty">No payments yet. Send a pain.001 request to /api/v1/payments.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 id="flowHeading">End-to-End Payment Flow</h2>
+        <span class="mono" style="color:var(--muted);" id="flowSub">Select a payment on the left</span>
+      </div>
+      <div class="card-body" id="flowContainer">
+        <div class="empty">Click any payment to inspect every hop (Channel &rarr; Idempotency &rarr; Enrichment &rarr; Screening &rarr; Ledger &rarr; Gateway &rarr; Settlement).</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2>Live Touch-Point Debug Log Feed</h2>
+      <div class="filters">
+        <input id="fE2E" placeholder="end_to_end_id / uetr" size="18" />
+        <select id="fService">
+          <option value="">All services</option>
+          <option value="channel-api">channel-api</option>
+          <option value="enrichment-api">enrichment-api</option>
+          <option value="screening-api">screening-api</option>
+          <option value="ledger-api">ledger-api</option>
+          <option value="network-gateway">network-gateway</option>
+          <option value="broker">broker</option>
+          <option value="temporal-worker">temporal-worker</option>
+        </select>
+        <select id="fLevel">
+          <option value="">All levels</option>
+          <option value="DEBUG">DEBUG</option>
+          <option value="INFO">INFO</option>
+          <option value="WARN">WARN</option>
+          <option value="ERROR">ERROR</option>
+        </select>
+        <input id="fTP" placeholder="touchpoint" size="14" />
+        <button onclick="loadEvents()">Apply</button>
+        <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;">
+          <input type="checkbox" id="autoRefresh" checked /> Auto (2s)
+        </label>
+      </div>
+    </div>
+    <div class="card-body" style="max-height: 460px; padding: 0;">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th><th>Service</th><th>Touchpoint</th><th>Level</th><th>Status</th><th>Latency</th><th>E2E / UETR</th><th>Summary / Payload</th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let selectedE2E = '';
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function stepClass(status, level) {
+  if (level === 'ERROR' || ['REJECTED','FAILED','BLOCK_HIT','TIMEOUT','ERROR'].includes(status)) return 'err';
+  if (level === 'WARN' || ['HOLD','SCREENING_HOLD','RETRY','COMPENSATED','HIT'].includes(status)) return 'warn';
+  return 'ok';
+}
+
+async function loadHealth() {
+  const r = await fetch('/api/v1/observability/health');
+  const h = await r.json();
+  const isPG = h.storage_mode === 'POSTGRES';
+  const badges = [
+    `<span class="badge"><span class="dot ${isPG ? 'ok' : 'warn'}"></span>Storage: <strong>${esc(h.storage_mode)}</strong> (${esc(h.storage_detail)})</span>`,
+    `<span class="badge"><span class="dot ${h.rabbitmq_status && h.rabbitmq_status.includes('CONNECTED') ? 'ok' : 'warn'}"></span>RabbitMQ: ${esc(h.rabbitmq_status || 'unknown')}</span>`,
+    `<span class="badge"><span class="dot ${h.temporal_status && h.temporal_status.includes('CONNECTED') ? 'ok' : 'warn'}"></span>Temporal: ${esc(h.temporal_status || 'configured')}</span>`,
+  ];
+  document.getElementById('statusBadges').innerHTML = badges.join('');
+
+  const c = h.table_counts || {};
+  const keys = ['payments','idempotency_keys','ledger_entries','gl_entries','audit_events','payment_touchpoints','rfp_requests','investigations'];
+  document.getElementById('kpiCounts').innerHTML = keys.map(k =>
+    `<div class="kpi"><div class="label">${esc(k.replace('_',' '))}</div><div class="val">${c[k] ?? 0}</div></div>`
+  ).join('');
+}
+
+async function loadPayments() {
+  const r = await fetch('/api/v1/observability/payments');
+  const list = await r.json();
+  const el = document.getElementById('paymentsList');
+  if (!Array.isArray(list) || list.length === 0) {
+    el.innerHTML = '<div class="empty">No payments yet. Send a pain.001 request to /api/v1/payments.</div>';
+    return;
+  }
+  el.innerHTML = list.map(p => {
+    const active = p.end_to_end_id === selectedE2E ? 'active' : '';
+    return `<div class="pmt-item ${active}" onclick="selectPayment('${esc(p.end_to_end_id)}')">
+      <div class="pmt-top">
+        <span>$${Number(p.amount).toLocaleString(undefined,{minimumFractionDigits:2})} · ${esc(p.rail || 'TBD')}</span>
+        <span class="pill ${esc(p.status)}">${esc(p.status)}</span>
+      </div>
+      <div class="pmt-sub"><strong>E2E:</strong> ${esc(p.end_to_end_id)} · ${esc(p.direction)}</div>
+      <div class="pmt-sub">UETR: ${esc(p.uetr)}</div>
+    </div>`;
+  }).join('');
+}
+
+async function selectPayment(e2e) {
+  selectedE2E = e2e;
+  document.getElementById('flowHeading').textContent = 'Flow: ' + e2e;
+  document.getElementById('flowSub').textContent = 'Ordered touch-point timeline';
+  const r = await fetch('/api/v1/observability/payments/' + encodeURIComponent(e2e) + '/flow');
+  const data = await r.json();
+  const steps = data.steps || [];
+  const el = document.getElementById('flowContainer');
+  if (steps.length === 0) {
+    el.innerHTML = '<div class="empty">No touch-point events recorded for this payment yet.</div>';
+    return;
+  }
+  const parts = [];
+  steps.forEach((s, i) => {
+    if (i > 0) parts.push('<div class="arrow">&rarr;</div>');
+    const cls = stepClass(s.status, s.level);
+    const payloadStr = s.payload ? JSON.stringify(s.payload, null, 2) : '';
+    parts.push(`<div class="step ${cls}">
+      <div class="step-title">${esc(s.touchpoint)}</div>
+      <div class="step-svc">${esc(s.service)} · <span class="pill ${esc(s.status)}">${esc(s.status)}</span></div>
+      <div class="step-meta">${new Date(s.created_at).toLocaleTimeString()} · ${s.latency_ms}ms</div>
+      <div class="step-sum">${esc(s.summary || s.error || '')}</div>
+      ${payloadStr ? `<details><summary>Payload</summary><pre>${esc(payloadStr)}</pre></details>` : ''}
+    </div>`);
+  });
+  el.innerHTML = `<div class="flow">${parts.join('')}</div>`;
+  loadPayments();
+}
+
+async function loadEvents() {
+  const params = new URLSearchParams();
+  const e2e = document.getElementById('fE2E').value.trim();
+  const svc = document.getElementById('fService').value;
+  const lvl = document.getElementById('fLevel').value;
+  const tp = document.getElementById('fTP').value.trim();
+  if (e2e) { params.set('end_to_end_id', e2e); }
+  if (svc) params.set('service', svc);
+  if (lvl) params.set('level', lvl);
+  if (tp) params.set('touchpoint', tp);
+  params.set('limit', '120');
+
+  const r = await fetch('/api/v1/observability/events?' + params.toString());
+  const rows = await r.json();
+  const body = document.getElementById('eventsBody');
+  if (!Array.isArray(rows) || rows.length === 0) {
+    body.innerHTML = '<tr><td colspan="8" class="empty">No matching touch-point events.</td></tr>';
+    return;
+  }
+  body.innerHTML = rows.map(e => {
+    const pStr = e.payload ? JSON.stringify(e.payload, null, 2) : '';
+    return `<tr>
+      <td class="mono">${new Date(e.created_at).toLocaleTimeString()}</td>
+      <td class="mono">${esc(e.service)}</td>
+      <td class="mono">${esc(e.touchpoint)}</td>
+      <td><span class="pill ${esc(e.level)}">${esc(e.level)}</span></td>
+      <td><span class="pill ${esc(e.status)}">${esc(e.status)}</span></td>
+      <td class="mono">${e.latency_ms}ms</td>
+      <td class="mono">${esc(e.end_to_end_id || '-')}<div style="color:var(--muted);">${esc((e.uetr||'').slice(0,13))}</div></td>
+      <td>${esc(e.summary || e.error || '')}${pStr ? `<details><summary>JSON</summary><pre>${esc(pStr)}</pre></details>` : ''}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function refreshAll() {
+  await Promise.all([loadHealth(), loadPayments(), loadEvents()]);
+  if (selectedE2E) await selectPayment(selectedE2E);
+}
+
+refreshAll();
+setInterval(() => {
+  if (document.getElementById('autoRefresh').checked) refreshAll();
+}, 2000);
+</script>
+</body>
+</html>

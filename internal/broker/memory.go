@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -9,12 +10,12 @@ import (
 // MemoryBroker implements MessageBroker with consumer deduplication, retry backoff,
 // and Dead-Letter Queue (DLQ) routing for fast CI/VM SIT tests without Docker.
 type MemoryBroker struct {
-	mu          sync.Mutex
-	handlers    map[string]Handler
-	seenIDs     map[string]bool
-	published   []Message
-	dlq         []Message
-	retryDelay  time.Duration
+	mu         sync.Mutex
+	handlers   map[string]Handler
+	seenIDs    map[string]bool
+	published  []Message
+	dlq        []Message
+	retryDelay time.Duration
 }
 
 // NewMemoryBroker returns a new in-memory broker.
@@ -30,10 +31,11 @@ func (b *MemoryBroker) Subscribe(_ context.Context, queue string, handler Handle
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handlers[queue] = handler
+	slog.Debug("broker_subscribe", "broker", "memory", "queue", queue)
 	return nil
 }
 
-func (b *MemoryBroker) Publish(ctx context.Context, _ string, routingKey string, msg Message) error {
+func (b *MemoryBroker) Publish(ctx context.Context, exchange string, routingKey string, msg Message) error {
 	if msg.Timestamp.IsZero() {
 		msg.Timestamp = time.Now().UTC()
 	}
@@ -45,6 +47,7 @@ func (b *MemoryBroker) Publish(ctx context.Context, _ string, routingKey string,
 	// Consumer idempotency deduplication by Message.ID
 	if msg.ID != "" && b.seenIDs[msg.ID] {
 		b.mu.Unlock()
+		slog.Debug("broker_dedup_hit", "broker", "memory", "exchange", exchange, "routing_key", routingKey, "msg_id", msg.ID, "uetr", msg.UETR)
 		return nil
 	}
 	if msg.ID != "" {
@@ -54,6 +57,8 @@ func (b *MemoryBroker) Publish(ctx context.Context, _ string, routingKey string,
 	handler := b.handlers[routingKey]
 	b.mu.Unlock()
 
+	slog.Debug("broker_publish", "broker", "memory", "exchange", exchange, "routing_key", routingKey, "msg_id", msg.ID, "uetr", msg.UETR)
+
 	if handler == nil {
 		return nil
 	}
@@ -62,8 +67,10 @@ func (b *MemoryBroker) Publish(ctx context.Context, _ string, routingKey string,
 	var lastErr error
 	for attempt := 1; attempt <= msg.MaxRetries; attempt++ {
 		msg.Attempt = attempt
+		slog.Debug("broker_consume", "broker", "memory", "queue", routingKey, "msg_id", msg.ID, "uetr", msg.UETR, "attempt", attempt)
 		if err := handler(ctx, msg); err != nil {
 			lastErr = err
+			slog.Warn("broker_consume_retry", "broker", "memory", "queue", routingKey, "msg_id", msg.ID, "uetr", msg.UETR, "attempt", attempt, "error", err)
 			time.Sleep(b.retryDelay * time.Duration(attempt))
 			continue
 		}
@@ -74,6 +81,7 @@ func (b *MemoryBroker) Publish(ctx context.Context, _ string, routingKey string,
 	b.mu.Lock()
 	b.dlq = append(b.dlq, msg)
 	b.mu.Unlock()
+	slog.Error("broker_dlq_routed", "broker", "memory", "queue", routingKey, "msg_id", msg.ID, "uetr", msg.UETR, "error", lastErr)
 	return lastErr
 }
 

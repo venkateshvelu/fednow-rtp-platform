@@ -2,22 +2,28 @@ package store
 
 import (
 	"context"
+	"log/slog"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/pkg/iso20022"
+	"github.com/google/uuid"
 )
 
 // MemoryStore is a thread-safe in-memory Store seeded with realistic accounts,
 // participants, aliases, liquidity positions, and certificates for local dev & CI/VM SIT.
 type MemoryStore struct {
 	mu            sync.RWMutex
+	detail        string
 	idempotency   map[string]IdempotencyRecord
 	payments      map[string]iso20022.CanonicalPayment
-	msgIndex      map[string]string // MsgID -> UETR
-	e2eIndex      map[string]string // EndToEndID -> UETR
+	msgIndex      map[string]string
+	e2eIndex      map[string]string
 	accounts      map[string]Account
-	ledgerEntries map[string]LedgerEntry // idempotencyKey -> entry
+	ledgerEntries map[string]LedgerEntry
 	glEntries     []GLEntry
 	rfps          map[string]iso20022.Pain013RfP
 	returns       map[string]iso20022.Pacs004Return
@@ -28,11 +34,13 @@ type MemoryStore struct {
 	certs         map[string]CertRecord
 	disputes      map[string]DisputeCase
 	audit         []AuditEvent
+	touchpoints   []observability.TouchpointEvent
 }
 
 // NewMemoryStore creates and seeds an in-memory store.
 func NewMemoryStore() *MemoryStore {
 	s := &MemoryStore{
+		detail:        "in-memory mode",
 		idempotency:   make(map[string]IdempotencyRecord),
 		payments:      make(map[string]iso20022.CanonicalPayment),
 		msgIndex:      make(map[string]string),
@@ -52,9 +60,38 @@ func NewMemoryStore() *MemoryStore {
 	return s
 }
 
+func (s *MemoryStore) SetDetail(detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.detail = detail
+}
+
+func (s *MemoryStore) StorageMode() string { return "IN-MEMORY" }
+
+func (s *MemoryStore) StorageDetail() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.detail
+}
+
+func (s *MemoryStore) GetTableCounts(_ context.Context) map[string]int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return map[string]int64{
+		"payments":            int64(len(s.payments)),
+		"idempotency_keys":    int64(len(s.idempotency)),
+		"ledger_accounts":     int64(len(s.accounts)),
+		"ledger_entries":      int64(len(s.ledgerEntries)),
+		"gl_entries":          int64(len(s.glEntries)),
+		"audit_events":        int64(len(s.audit)),
+		"payment_touchpoints": int64(len(s.touchpoints)),
+		"rfp_requests":        int64(len(s.rfps)),
+		"investigations":      int64(len(s.cases)),
+	}
+}
+
 func (s *MemoryStore) seed() {
 	now := time.Now().UTC()
-	// Seed accounts covering happy path + every exception condition
 	accts := []Account{
 		{AccountID: "ACC-1001", RoutingNumber: "021000021", CustomerName: "Alice Johnson", Tier: "CONSUMER", AccountType: "DDA", Currency: "USD", Status: "ACTIVE", AvailableBalance: 100000.00, LedgerBalance: 100000.00},
 		{AccountID: "ACC-1002", RoutingNumber: "021000021", CustomerName: "Bob Smith", Tier: "CONSUMER", AccountType: "DDA", Currency: "USD", Status: "ACTIVE", AvailableBalance: 5000.00, LedgerBalance: 5000.00},
@@ -69,7 +106,6 @@ func (s *MemoryStore) seed() {
 		s.accounts[a.AccountID] = a
 	}
 
-	// Seed participant directory (FedNow & TCH RTP)
 	parts := []Participant{
 		{RoutingNumber: "021000021", InstitutionName: "Our Bank NA", FedNowEnabled: true, FedNowSend: true, FedNowReceive: true, FedNowRfP: true, RTPEnabled: true, RTPSend: true, RTPReceive: true, RTPRfP: true, UnitCostFedNow: 0.045, UnitCostRTP: 0.045, SyncedAt: now},
 		{RoutingNumber: "026009593", InstitutionName: "Bank of America NA", FedNowEnabled: true, FedNowSend: true, FedNowReceive: true, FedNowRfP: true, RTPEnabled: true, RTPSend: true, RTPReceive: true, RTPRfP: true, UnitCostFedNow: 0.045, UnitCostRTP: 0.035, SyncedAt: now},
@@ -81,15 +117,12 @@ func (s *MemoryStore) seed() {
 		s.participants[p.RoutingNumber] = p
 	}
 
-	// Seed aliases (US-031)
 	s.aliases["alice@example.com"] = AliasRecord{Alias: "alice@example.com", AliasType: "EMAIL", RoutingNumber: "021000021", AccountNumber: "ACC-1001", CustomerName: "Alice Johnson", ConsentActive: true}
 	s.aliases["+15550001002"] = AliasRecord{Alias: "+15550001002", AliasType: "PHONE", RoutingNumber: "021000021", AccountNumber: "ACC-1002", CustomerName: "Bob Smith", ConsentActive: true}
 
-	// Seed liquidity positions (BR-020 / US-027)
 	s.liquidity[iso20022.RailFedNow] = LiquidityPosition{Rail: iso20022.RailFedNow, AccountName: "FedMaster Account", Balance: 50000000.00, YellowThreshold: 15000000.00, RedThreshold: 10000000.00, UpdatedAt: now}
 	s.liquidity[iso20022.RailRTP] = LiquidityPosition{Rail: iso20022.RailRTP, AccountName: "TCH RTP Prefunded Joint Account (FRBNY)", Balance: 40000000.00, YellowThreshold: 15000000.00, RedThreshold: 10000000.00, UpdatedAt: now}
 
-	// Seed certificates (US-004: 60/30/14-day expiry monitoring)
 	s.certs["cert-fednow-mtls-1"] = CertRecord{CertID: "cert-fednow-mtls-1", Rail: "FEDNOW", Usage: "MTLS", ExpiresAt: now.Add(20 * 24 * time.Hour), Active: true}
 	s.certs["cert-rtp-xmldsig-1"] = CertRecord{CertID: "cert-rtp-xmldsig-1", Rail: "RTP", Usage: "XMLDSIG", ExpiresAt: now.Add(180 * 24 * time.Hour), Active: true}
 }
@@ -178,6 +211,7 @@ func (s *MemoryStore) ListPayments(_ context.Context) []iso20022.CanonicalPaymen
 	for _, p := range s.payments {
 		out = append(out, p)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
 }
 
@@ -433,6 +467,75 @@ func (s *MemoryStore) ListAuditByUETR(_ context.Context, uetr string) []AuditEve
 	for _, e := range s.audit {
 		if uetr == "" || e.UETR == uetr {
 			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (s *MemoryStore) SaveTouchpoint(_ context.Context, e observability.TouchpointEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e.EventID == "" {
+		e.EventID = uuid.NewString()
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	if e.Level == "" {
+		e.Level = "DEBUG"
+	}
+	s.touchpoints = append(s.touchpoints, e)
+	if len(s.touchpoints) > 5000 {
+		s.touchpoints = s.touchpoints[len(s.touchpoints)-5000:]
+	}
+	slog.Debug("touchpoint",
+		"event_id", e.EventID,
+		"trace_id", e.TraceID,
+		"uetr", e.UETR,
+		"msg_id", e.MsgID,
+		"instr_id", e.InstrID,
+		"end_to_end_id", e.EndToEndID,
+		"idempotency_key", e.IdempotencyKey,
+		"tp_service", e.Service,
+		"touchpoint", e.Touchpoint,
+		"rail", e.Rail,
+		"direction", e.Direction,
+		"status", e.Status,
+		"latency_ms", e.LatencyMS,
+		"summary", e.Summary,
+		"error", e.Error,
+	)
+	return nil
+}
+
+func (s *MemoryStore) ListTouchpoints(_ context.Context, f observability.EventFilter) []observability.TouchpointEvent {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limit := f.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var out []observability.TouchpointEvent
+	for i := len(s.touchpoints) - 1; i >= 0; i-- {
+		e := s.touchpoints[i]
+		if f.EndToEndID != "" && !strings.EqualFold(e.EndToEndID, f.EndToEndID) && !strings.Contains(strings.ToUpper(e.UETR), strings.ToUpper(f.EndToEndID)) {
+			continue
+		}
+		if f.UETR != "" && !strings.EqualFold(e.UETR, f.UETR) {
+			continue
+		}
+		if f.Service != "" && !strings.EqualFold(e.Service, f.Service) {
+			continue
+		}
+		if f.Level != "" && !strings.EqualFold(e.Level, f.Level) {
+			continue
+		}
+		if f.Touchpoint != "" && !strings.Contains(strings.ToUpper(e.Touchpoint), strings.ToUpper(f.Touchpoint)) {
+			continue
+		}
+		out = append(out, e)
+		if len(out) >= limit {
+			break
 		}
 	}
 	return out

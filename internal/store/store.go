@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/pkg/iso20022"
 )
 
@@ -149,6 +150,11 @@ type DisputeCase struct {
 
 // Store defines the persistence contract implemented by both MemoryStore and PostgresStore.
 type Store interface {
+	// Metadata for observability dashboard & startup banner
+	StorageMode() string   // "POSTGRES" or "IN-MEMORY"
+	StorageDetail() string // host/db or fallback reason
+	GetTableCounts(ctx context.Context) map[string]int64
+
 	// Idempotency (BR-004)
 	GetIdempotency(ctx context.Context, key string) (*IdempotencyRecord, bool)
 	FindDuplicatePayment(ctx context.Context, msgID, e2eID, uetr string) (*iso20022.CanonicalPayment, bool)
@@ -199,4 +205,8 @@ type Store interface {
 	GetDispute(ctx context.Context, id string) (*DisputeCase, bool)
 	AppendAudit(ctx context.Context, e AuditEvent) error
 	ListAuditByUETR(ctx context.Context, uetr string) []AuditEvent
+
+	// Observability Touchpoints
+	SaveTouchpoint(ctx context.Context, e observability.TouchpointEvent) error
+	ListTouchpoints(ctx context.Context, filter observability.EventFilter) []observability.TouchpointEvent
 }

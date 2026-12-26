@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 
 	"github.com/bank/fednow-rtp-platform/internal/broker"
 	"github.com/bank/fednow-rtp-platform/internal/config"
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/internal/store"
 	ptemporal "github.com/bank/fednow-rtp-platform/internal/temporal"
 	"github.com/bank/fednow-rtp-platform/pkg/clients"
@@ -16,30 +18,31 @@ import (
 
 func main() {
 	cfg := config.Load()
+	_, logPath, closeLog := observability.InitLogger("worker", cfg.LogLevel, cfg.LogDir)
+	defer closeLog()
 
-	var st store.Store = store.NewMemoryStore()
-	if !cfg.UseInMemoryStore {
-		pg, err := store.NewPostgresStore(cfg.PostgresDSN)
-		if err != nil {
-			slog.Warn("postgres unavailable, using in-memory store", "error", err)
-		} else {
-			st = pg
-			defer pg.Close()
-		}
+	st, closeStore, err := store.OpenWithRetry(cfg, "worker")
+	if err != nil {
+		slog.Error("fatal_startup_error", "service", "worker", "error", err)
+		fmt.Fprintf(os.Stderr, "\nFATAL: %v\n\n", err)
+		os.Exit(1)
 	}
+	defer closeStore()
 
 	var br broker.MessageBroker = broker.NewMemoryBroker()
+	rabbitStatus := "IN-MEMORY (USE_IN_MEMORY_BROKER=true)"
 	if !cfg.UseInMemoryBroker {
 		rmq, err := broker.NewRabbitMQBroker(cfg.RabbitMQURL)
 		if err != nil {
-			slog.Warn("rabbitmq unavailable, using in-memory broker", "error", err)
+			rabbitStatus = fmt.Sprintf("IN-MEMORY FALLBACK (%v)", err)
+			slog.Warn("rabbitmq_fallback_to_memory", "error", err)
 		} else {
 			br = rmq
+			rabbitStatus = "CONNECTED"
 			defer rmq.Close()
 		}
 	}
 
-	// Start RabbitMQ consumer for notification events
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_ = br.Subscribe(ctx, broker.QueueNotifications, func(_ context.Context, msg broker.Message) error {
@@ -47,7 +50,6 @@ func main() {
 		return nil
 	})
 
-	// Connect to Temporal server
 	tc, err := client.Dial(client.Options{
 		HostPort:  cfg.TemporalAddress,
 		Namespace: cfg.TemporalNamespace,
@@ -57,6 +59,17 @@ func main() {
 		os.Exit(1)
 	}
 	defer tc.Close()
+	temporalStatus := fmt.Sprintf("CONNECTED (%s / %s)", cfg.TemporalAddress, cfg.TemporalNamespace)
+
+	observability.PrintBanner(observability.BannerInfo{
+		Service:        "worker",
+		LogLevel:       cfg.LogLevel,
+		LogFile:        logPath,
+		StorageMode:    st.StorageMode(),
+		StorageDetail:  st.StorageDetail(),
+		RabbitMQStatus: rabbitStatus,
+		TemporalStatus: temporalStatus,
+	})
 
 	cl := clients.NewPlatformClients(cfg.EnrichmentAPIURL, cfg.ScreeningAPIURL, cfg.LedgerAPIURL, cfg.NetworkGatewayURL)
 	acts := &ptemporal.Activities{Clients: cl, Store: st, Broker: br}

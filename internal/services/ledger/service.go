@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,12 +9,12 @@ import (
 	"time"
 
 	"github.com/bank/fednow-rtp-platform/internal/middleware"
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/internal/store"
 	"github.com/bank/fednow-rtp-platform/pkg/iso20022"
 	"github.com/google/uuid"
 )
 
-// PostingRequest represents a memo-hold, hard-post, release, credit, or return posting command.
 type PostingRequest struct {
 	IdempotencyKey string  `json:"idempotency_key"`
 	UETR           string  `json:"uetr"`
@@ -24,7 +25,6 @@ type PostingRequest struct {
 	Direction      string  `json:"direction,omitempty"`
 }
 
-// PostingResponse returns atomic posting status and updated balances.
 type PostingResponse struct {
 	Success          bool    `json:"success"`
 	Duplicate        bool    `json:"duplicate,omitempty"`
@@ -36,7 +36,6 @@ type PostingResponse struct {
 	HeldBalance      float64 `json:"held_balance"`
 }
 
-// Service implements Core Posting / Shadow Ledger REST API with strict atomic idempotency.
 type Service struct {
 	mu    sync.Mutex
 	store store.Store
@@ -49,7 +48,9 @@ func NewService(st store.Store) *Service {
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		middleware.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "ledger-api"})
+		middleware.WriteJSON(w, http.StatusOK, map[string]string{
+			"status": "ok", "service": "ledger-api", "storage_mode": s.store.StorageMode(),
+		})
 	})
 	mux.HandleFunc("GET /api/v1/accounts/{accountId}", s.handleGetAccount)
 	mux.HandleFunc("POST /api/v1/ledger/memo-hold", s.handleMemoHold)
@@ -59,6 +60,26 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/ledger/return-debit", s.handleReturnDebit)
 	mux.HandleFunc("GET /api/v1/ledger/recon", s.handleRecon)
 	return middleware.TraceAndLog("ledger-api", mux)
+}
+
+func (s *Service) recordTP(ctx context.Context, req PostingRequest, tp, status, level string, start time.Time, res PostingResponse) {
+	_ = s.store.SaveTouchpoint(ctx, observability.TouchpointEvent{
+		TraceID:        middleware.TraceIDFromContext(ctx),
+		UETR:           req.UETR,
+		MsgID:          middleware.MsgIDFromContext(ctx),
+		InstrID:        middleware.InstrIDFromContext(ctx),
+		EndToEndID:     middleware.EndToEndIDFromContext(ctx),
+		IdempotencyKey: req.IdempotencyKey,
+		Service:        "ledger-api",
+		Touchpoint:     tp,
+		Rail:           req.Rail,
+		Direction:      req.Direction,
+		Status:         status,
+		Level:          level,
+		LatencyMS:      time.Since(start).Milliseconds(),
+		Summary:        fmt.Sprintf("acct=%s amt=%.2f avail=%.2f held=%.2f dup=%v %s", req.AccountID, req.Amount, res.AvailableBalance, res.HeldBalance, res.Duplicate, res.ReasonDetail),
+		Payload:        res,
+	})
 }
 
 func (s *Service) handleGetAccount(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +115,7 @@ func (s *Service) decodeReq(w http.ResponseWriter, r *http.Request) (PostingRequ
 }
 
 func (s *Service) handleMemoHold(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	req, ok := s.decodeReq(w, r)
 	if !ok {
 		return
@@ -105,32 +127,42 @@ func (s *Service) handleMemoHold(w http.ResponseWriter, r *http.Request) {
 	idemKey := "MEMO_HOLD:" + req.IdempotencyKey
 	if existing, found := s.store.GetLedgerEntryByIdempotency(ctx, idemKey); found {
 		acct, _ := s.store.GetAccount(ctx, req.AccountID)
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+		res := PostingResponse{
 			Success: true, Duplicate: true, EntryID: existing.EntryID,
 			AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-		})
+		}
+		s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "HIT", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
 	acct, exists := s.store.GetAccount(ctx, req.AccountID)
 	if !exists {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "account not found"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "account not found"}
+		s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	if acct.Status == "CLOSED" {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonClosedAccount, ReasonDetail: "account closed"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonClosedAccount, ReasonDetail: "account closed"}
+		s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	if acct.Status == "FROZEN" {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonBlockedAccount, ReasonDetail: "account frozen"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonBlockedAccount, ReasonDetail: "account frozen"}
+		s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	if acct.AvailableBalance < req.Amount {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+		res := PostingResponse{
 			Success: false, ReasonCode: iso20022.ReasonInsufficientFunds,
 			ReasonDetail:     fmt.Sprintf("available %.2f < requested %.2f", acct.AvailableBalance, req.Amount),
 			AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-		})
+		}
+		s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -145,13 +177,16 @@ func (s *Service) handleMemoHold(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveLedgerEntry(ctx, entry)
 
-	middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+	res := PostingResponse{
 		Success: true, EntryID: entry.EntryID,
 		AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-	})
+	}
+	s.recordTP(ctx, req, "LEDGER_MEMO_HOLD", "OK", "DEBUG", start, res)
+	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Service) handleHardPost(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	req, ok := s.decodeReq(w, r)
 	if !ok {
 		return
@@ -163,16 +198,20 @@ func (s *Service) handleHardPost(w http.ResponseWriter, r *http.Request) {
 	idemKey := "HARD_POST:" + req.IdempotencyKey
 	if existing, found := s.store.GetLedgerEntryByIdempotency(ctx, idemKey); found {
 		acct, _ := s.store.GetAccount(ctx, req.AccountID)
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+		res := PostingResponse{
 			Success: true, Duplicate: true, EntryID: existing.EntryID,
 			AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-		})
+		}
+		s.recordTP(ctx, req, "LEDGER_HARD_POST", "HIT", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
 	acct, exists := s.store.GetAccount(ctx, req.AccountID)
 	if !exists {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "account not found"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "account not found"}
+		s.recordTP(ctx, req, "LEDGER_HARD_POST", "REJECTED", "ERROR", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	acct.HeldBalance -= req.Amount
@@ -195,13 +234,16 @@ func (s *Service) handleHardPost(w http.ResponseWriter, r *http.Request) {
 		Amount: req.Amount, AccountingDate: time.Now().UTC().Format("2006-01-02"), CreatedAt: time.Now().UTC(),
 	})
 
-	middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+	res := PostingResponse{
 		Success: true, EntryID: entry.EntryID,
 		AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-	})
+	}
+	s.recordTP(ctx, req, "LEDGER_HARD_POST", "OK", "INFO", start, res)
+	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Service) handleReleaseHold(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	req, ok := s.decodeReq(w, r)
 	if !ok {
 		return
@@ -213,10 +255,11 @@ func (s *Service) handleReleaseHold(w http.ResponseWriter, r *http.Request) {
 	idemKey := "RELEASE_HOLD:" + req.IdempotencyKey
 	if existing, found := s.store.GetLedgerEntryByIdempotency(ctx, idemKey); found {
 		acct, _ := s.store.GetAccount(ctx, req.AccountID)
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+		res := PostingResponse{
 			Success: true, Duplicate: true, EntryID: existing.EntryID,
 			AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-		})
+		}
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -237,13 +280,16 @@ func (s *Service) handleReleaseHold(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveLedgerEntry(ctx, entry)
 
-	middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+	res := PostingResponse{
 		Success: true, EntryID: entry.EntryID,
 		AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-	})
+	}
+	s.recordTP(ctx, req, "LEDGER_RELEASE_HOLD", "COMPENSATED", "WARN", start, res)
+	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Service) handleCredit(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	req, ok := s.decodeReq(w, r)
 	if !ok {
 		return
@@ -255,28 +301,38 @@ func (s *Service) handleCredit(w http.ResponseWriter, r *http.Request) {
 	idemKey := "CREDIT:" + req.IdempotencyKey
 	if existing, found := s.store.GetLedgerEntryByIdempotency(ctx, idemKey); found {
 		acct, _ := s.store.GetAccount(ctx, req.AccountID)
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+		res := PostingResponse{
 			Success: true, Duplicate: true, EntryID: existing.EntryID,
 			AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-		})
+		}
+		s.recordTP(ctx, req, "LEDGER_CREDIT", "HIT", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
 	acct, exists := s.store.GetAccount(ctx, req.AccountID)
 	if !exists {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "creditor account not found"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "creditor account not found"}
+		s.recordTP(ctx, req, "LEDGER_CREDIT", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	switch acct.Status {
 	case "CLOSED":
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonClosedAccount, ReasonDetail: "account closed"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonClosedAccount, ReasonDetail: "account closed"}
+		s.recordTP(ctx, req, "LEDGER_CREDIT", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	case "FROZEN", "POST_NO_CREDITS":
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonBlockedAccount, ReasonDetail: "account restricted: " + acct.Status})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonBlockedAccount, ReasonDetail: "account restricted: " + acct.Status}
+		s.recordTP(ctx, req, "LEDGER_CREDIT", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 	if req.Currency != acct.Currency {
-		middleware.WriteJSON(w, http.StatusOK, PostingResponse{Success: false, ReasonCode: iso20022.ReasonInvalidTransaction, ReasonDetail: "currency mismatch"})
+		res := PostingResponse{Success: false, ReasonCode: iso20022.ReasonInvalidTransaction, ReasonDetail: "currency mismatch"}
+		s.recordTP(ctx, req, "LEDGER_CREDIT", "REJECTED", "WARN", start, res)
+		middleware.WriteJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -296,13 +352,16 @@ func (s *Service) handleCredit(w http.ResponseWriter, r *http.Request) {
 		Amount: req.Amount, AccountingDate: time.Now().UTC().Format("2006-01-02"), CreatedAt: time.Now().UTC(),
 	})
 
-	middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+	res := PostingResponse{
 		Success: true, EntryID: entry.EntryID,
 		AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-	})
+	}
+	s.recordTP(ctx, req, "LEDGER_CREDIT", "OK", "INFO", start, res)
+	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Service) handleReturnDebit(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	req, ok := s.decodeReq(w, r)
 	if !ok {
 		return
@@ -340,10 +399,12 @@ func (s *Service) handleReturnDebit(w http.ResponseWriter, r *http.Request) {
 		Currency: req.Currency, Status: "POSTED", GLCode: "GL-RETURN-OUT", CreatedAt: time.Now().UTC(),
 	}
 	_ = s.store.SaveLedgerEntry(ctx, entry)
-	middleware.WriteJSON(w, http.StatusOK, PostingResponse{
+	res := PostingResponse{
 		Success: true, EntryID: entry.EntryID,
 		AvailableBalance: acct.AvailableBalance, LedgerBalance: acct.LedgerBalance, HeldBalance: acct.HeldBalance,
-	})
+	}
+	s.recordTP(ctx, req, "LEDGER_RETURN_DEBIT", "OK", "INFO", start, res)
+	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Service) handleRecon(w http.ResponseWriter, r *http.Request) {
@@ -357,10 +418,7 @@ func (s *Service) handleRecon(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{
-		"gl_entry_count": len(entries),
-		"total_debit":    dr,
-		"total_credit":   cr,
-		"net_position":   cr - dr,
-		"entries":        entries,
+		"gl_entry_count": len(entries), "total_debit": dr, "total_credit": cr,
+		"net_position": cr - dr, "entries": entries,
 	})
 }

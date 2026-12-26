@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -8,21 +9,28 @@ import (
 	"time"
 
 	"github.com/bank/fednow-rtp-platform/internal/middleware"
+	"github.com/bank/fednow-rtp-platform/internal/observability"
+	"github.com/bank/fednow-rtp-platform/internal/store"
 	"github.com/bank/fednow-rtp-platform/pkg/iso20022"
 	"github.com/google/uuid"
 )
 
-// Service simulates the FedNow & TCH RTP Network Gateway (BR-001, BR-002, BR-009, BR-010, BR-019).
 type Service struct {
 	mu          sync.RWMutex
-	journal     map[string]iso20022.Pacs002Response // UETR -> settled/rejected response
+	store       store.Store
+	journal     map[string]iso20022.Pacs002Response
 	railHealthy map[iso20022.Rail]bool
 	failCount   map[iso20022.Rail]int
 	admiEvents  []iso20022.Admi004Event
 }
 
 func NewService() *Service {
+	return NewServiceWithStore(nil)
+}
+
+func NewServiceWithStore(st store.Store) *Service {
 	return &Service{
+		store:   st,
 		journal: make(map[string]iso20022.Pacs002Response),
 		railHealthy: map[iso20022.Rail]bool{
 			iso20022.RailFedNow: true,
@@ -32,14 +40,33 @@ func NewService() *Service {
 	}
 }
 
+func (s *Service) recordTP(ctx context.Context, tp, uetr, e2e, rail, status, level, summary string, start time.Time, payload any) {
+	if s.store == nil {
+		return
+	}
+	_ = s.store.SaveTouchpoint(ctx, observability.TouchpointEvent{
+		TraceID:    middleware.TraceIDFromContext(ctx),
+		UETR:       uetr,
+		EndToEndID: e2e,
+		Service:    "network-gateway",
+		Touchpoint: tp,
+		Rail:       rail,
+		Direction:  "OUTBOUND",
+		Status:     status,
+		Level:      level,
+		LatencyMS:  time.Since(start).Milliseconds(),
+		Summary:    summary,
+		Payload:    payload,
+	})
+}
+
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{
-			"status":         "ok",
-			"service":        "network-gateway",
+			"status": "ok", "service": "network-gateway",
 			"fednow_healthy": s.railHealthy[iso20022.RailFedNow],
 			"rtp_healthy":    s.railHealthy[iso20022.RailRTP],
 		})
@@ -56,6 +83,7 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) handleSendPacs008(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var p iso20022.CanonicalPayment
 	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "invalid pacs.008 JSON")
@@ -69,16 +97,15 @@ func (s *Service) handleSendPacs008(w http.ResponseWriter, r *http.Request) {
 	healthy := s.railHealthy[p.Rail]
 	s.mu.RUnlock()
 	if !healthy {
+		s.recordTP(r.Context(), "GW_CIRCUIT_BREAKER_OPEN", p.UETR, p.EndToEndID, string(p.Rail), "ERROR", "ERROR", "rail circuit breaker open", start, nil)
 		middleware.WriteError(w, http.StatusServiceUnavailable, iso20022.ReasonCentralBankReject, "rail circuit breaker open: "+string(p.Rail))
 		return
 	}
 
-	// Deterministic simulation triggers via remittance/header
 	sim := strings.ToUpper(r.Header.Get("X-Simulate-Network"))
 	rem := strings.ToUpper(p.RemittanceInfo)
 
 	if sim == "TIMEOUT" || strings.Contains(rem, "SIM_TIMEOUT") {
-		// Record delayed settlement in journal so subsequent pacs.028 resolves it!
 		resp := iso20022.Pacs002Response{
 			MsgID: "STS-" + uuid.NewString()[:8], OriginalMsgID: p.MsgID, OriginalInstrID: p.InstrID,
 			OriginalE2EID: p.EndToEndID, OriginalUETR: p.UETR, Rail: p.Rail,
@@ -93,6 +120,7 @@ func (s *Service) handleSendPacs008(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.journal[p.UETR] = resp
 		s.mu.Unlock()
+		s.recordTP(r.Context(), "GW_PACS008_TIMEOUT", p.UETR, p.EndToEndID, string(p.Rail), "TIMEOUT", "WARN", "simulated 504 timeout; awaiting pacs.028", start, resp)
 		middleware.WriteError(w, http.StatusGatewayTimeout, "TIMEOUT", "simulated network timeout; trigger pacs.028")
 		return
 	}
@@ -111,11 +139,11 @@ func (s *Service) handleSendPacs008(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.journal[p.UETR] = resp
 		s.mu.Unlock()
+		s.recordTP(r.Context(), "GW_PACS002_RJCT", p.UETR, p.EndToEndID, string(p.Rail), "REJECTED", "WARN", "network rejected: "+reason, start, resp)
 		middleware.WriteJSON(w, http.StatusOK, resp)
 		return
 	}
 
-	// Happy path settlement (ACSC; supports ACWP nuance for RTP if requested)
 	status := iso20022.TxStatusACSC
 	if p.Rail == iso20022.RailRTP && strings.Contains(rem, "SIM_ACWP") {
 		status = iso20022.TxStatusACWP
@@ -129,10 +157,12 @@ func (s *Service) handleSendPacs008(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.journal[p.UETR] = resp
 	s.mu.Unlock()
+	s.recordTP(r.Context(), "GW_PACS002_"+status, p.UETR, p.EndToEndID, string(p.Rail), status, "INFO", "pacs.008 settled on "+string(p.Rail), start, resp)
 	middleware.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handlePacs028(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var req iso20022.Pacs028Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "invalid pacs.028 JSON")
@@ -142,30 +172,37 @@ func (s *Service) handlePacs028(w http.ResponseWriter, r *http.Request) {
 	resp, ok := s.journal[req.OriginalUETR]
 	s.mu.RUnlock()
 	if !ok {
+		s.recordTP(r.Context(), "GW_PACS028_INQUIRY", req.OriginalUETR, "", string(req.Rail), "UNKNOWN", "WARN", "UETR not found in journal", start, req)
 		middleware.WriteError(w, http.StatusNotFound, "UNKN", "transaction status unknown in network journal")
 		return
 	}
+	s.recordTP(r.Context(), "GW_PACS028_INQUIRY", req.OriginalUETR, resp.OriginalE2EID, string(req.Rail), resp.TxStatus, "INFO", "resolved status from network journal", start, resp)
 	middleware.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handlePacs004(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	var ret iso20022.Pacs004Return
 	if err := json.NewDecoder(r.Body).Decode(&ret); err != nil {
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "invalid pacs.004 JSON")
 		return
 	}
 	if err := iso20022.ValidateReturnCode(ret.Rail, ret.ReasonCode, ret.ReturnAmount, ret.OriginalAmount); err != nil {
-		middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
+		resp := iso20022.Pacs002Response{
 			MsgID: "STS-" + uuid.NewString()[:8], OriginalUETR: ret.ReturnUETR, Rail: ret.Rail,
 			TxStatus: iso20022.TxStatusRJCT, ReasonCode: iso20022.ReasonInvalidFormat, AdditionalInfo: err.Error(),
 			CreatedAt: time.Now().UTC(),
-		})
+		}
+		s.recordTP(r.Context(), "GW_PACS004_RETURN", ret.ReturnUETR, "", string(ret.Rail), "REJECTED", "WARN", err.Error(), start, resp)
+		middleware.WriteJSON(w, http.StatusOK, resp)
 		return
 	}
-	middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
+	resp := iso20022.Pacs002Response{
 		MsgID: "STS-" + uuid.NewString()[:8], OriginalUETR: ret.ReturnUETR, Rail: ret.Rail,
 		TxStatus: iso20022.TxStatusACSC, AdditionalInfo: "return settled", SettledAt: time.Now().UTC(), CreatedAt: time.Now().UTC(),
-	})
+	}
+	s.recordTP(r.Context(), "GW_PACS004_RETURN", ret.ReturnUETR, "", string(ret.Rail), "ACSC", "INFO", "return settled", start, resp)
+	middleware.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handlePain013(w http.ResponseWriter, r *http.Request) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -49,7 +50,6 @@ func (r *RabbitMQBroker) declareTopology() error {
 			return fmt.Errorf("declare exchange %s: %w", ex, err)
 		}
 	}
-	// Primary durable queues with DLX pointing to retry/DLQ
 	queues := []string{QueueOutboundIntake, QueueInboundIntake, QueueNotifications}
 	for _, q := range queues {
 		if _, err := r.ch.QueueDeclare(q, true, false, false, false, amqp.Table{
@@ -62,7 +62,6 @@ func (r *RabbitMQBroker) declareTopology() error {
 			return err
 		}
 	}
-	// Retry queue with 5s TTL returning back to main exchange
 	if _, err := r.ch.QueueDeclare(QueueRetry, true, false, false, false, amqp.Table{
 		"x-message-ttl":          int32(5000),
 		"x-dead-letter-exchange": ExchangePayments,
@@ -72,7 +71,6 @@ func (r *RabbitMQBroker) declareTopology() error {
 	if err := r.ch.QueueBind(QueueRetry, "#", ExchangeRetry, false, nil); err != nil {
 		return err
 	}
-	// Dead-letter queue
 	if _, err := r.ch.QueueDeclare(QueueDLQ, true, false, false, false, nil); err != nil {
 		return err
 	}
@@ -87,13 +85,19 @@ func (r *RabbitMQBroker) Publish(ctx context.Context, exchange, routingKey strin
 	if err != nil {
 		return err
 	}
-	return r.ch.PublishWithContext(ctx, exchange, routingKey, false, false, amqp.Publishing{
+	err = r.ch.PublishWithContext(ctx, exchange, routingKey, false, false, amqp.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		MessageId:    msg.ID,
 		Timestamp:    msg.Timestamp,
 		Body:         body,
 	})
+	if err != nil {
+		slog.Error("broker_publish_error", "broker", "rabbitmq", "exchange", exchange, "routing_key", routingKey, "msg_id", msg.ID, "uetr", msg.UETR, "error", err)
+		return err
+	}
+	slog.Debug("broker_publish", "broker", "rabbitmq", "exchange", exchange, "routing_key", routingKey, "msg_id", msg.ID, "uetr", msg.UETR)
+	return nil
 }
 
 func (r *RabbitMQBroker) Subscribe(ctx context.Context, queue string, handler Handler) error {
@@ -101,6 +105,7 @@ func (r *RabbitMQBroker) Subscribe(ctx context.Context, queue string, handler Ha
 	if err != nil {
 		return err
 	}
+	slog.Debug("broker_subscribe", "broker", "rabbitmq", "queue", queue)
 	go func() {
 		for {
 			select {
@@ -112,13 +117,14 @@ func (r *RabbitMQBroker) Subscribe(ctx context.Context, queue string, handler Ha
 				}
 				var msg Message
 				if err := json.Unmarshal(d.Body, &msg); err != nil {
-					_ = d.Nack(false, false) // send poison message directly to DLQ
+					slog.Error("broker_dlq_routed", "broker", "rabbitmq", "queue", queue, "reason", "invalid_json", "error", err)
+					_ = d.Nack(false, false)
 					continue
 				}
-				// Consumer dedup
 				r.mu.Lock()
 				if msg.ID != "" && r.seenIDs[msg.ID] {
 					r.mu.Unlock()
+					slog.Debug("broker_dedup_hit", "broker", "rabbitmq", "queue", queue, "msg_id", msg.ID, "uetr", msg.UETR)
 					_ = d.Ack(false)
 					continue
 				}
@@ -127,12 +133,14 @@ func (r *RabbitMQBroker) Subscribe(ctx context.Context, queue string, handler Ha
 				}
 				r.mu.Unlock()
 
+				slog.Debug("broker_consume", "broker", "rabbitmq", "queue", queue, "msg_id", msg.ID, "uetr", msg.UETR, "attempt", msg.Attempt+1)
 				if err := handler(ctx, msg); err != nil {
 					if msg.MaxRetries == 0 {
 						msg.MaxRetries = 3
 					}
 					if msg.Attempt+1 < msg.MaxRetries {
 						msg.Attempt++
+						slog.Warn("broker_consume_retry", "broker", "rabbitmq", "queue", queue, "msg_id", msg.ID, "uetr", msg.UETR, "attempt", msg.Attempt, "error", err)
 						_ = r.Publish(ctx, ExchangeRetry, d.RoutingKey, msg)
 						_ = d.Ack(false)
 					} else {
@@ -140,7 +148,8 @@ func (r *RabbitMQBroker) Subscribe(ctx context.Context, queue string, handler Ha
 						r.mu.Lock()
 						r.dlq = append(r.dlq, msg)
 						r.mu.Unlock()
-						_ = d.Nack(false, false) // DLQ
+						slog.Error("broker_dlq_routed", "broker", "rabbitmq", "queue", queue, "msg_id", msg.ID, "uetr", msg.UETR, "error", err)
+						_ = d.Nack(false, false)
 					}
 					continue
 				}

@@ -7,11 +7,15 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bank/fednow-rtp-platform/internal/broker"
 	"github.com/bank/fednow-rtp-platform/internal/middleware"
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/internal/services/enrichment"
 	"github.com/bank/fednow-rtp-platform/internal/services/ledger"
 	"github.com/bank/fednow-rtp-platform/internal/services/screening"
@@ -26,17 +30,91 @@ type Service struct {
 	store   store.Store
 	broker  broker.MessageBroker
 	clients *clients.PlatformClients
+
+	statusMu       sync.RWMutex
+	rabbitStatus   string
+	temporalStatus string
 }
 
 func NewService(st store.Store, br broker.MessageBroker, cl *clients.PlatformClients) *Service {
-	return &Service{store: st, broker: br, clients: cl}
+	return &Service{
+		store:          st,
+		broker:         br,
+		clients:        cl,
+		rabbitStatus:   "UNKNOWN",
+		temporalStatus: "UNKNOWN",
+	}
+}
+
+// SetRuntimeStatus sets the live RabbitMQ and Temporal status strings exposed on /api/v1/observability/health.
+func (s *Service) SetRuntimeStatus(rabbitStatus, temporalStatus string) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if rabbitStatus != "" {
+		s.rabbitStatus = rabbitStatus
+	}
+	if temporalStatus != "" {
+		s.temporalStatus = temporalStatus
+	}
+}
+
+func (s *Service) recordTP(ctx context.Context, touchpoint, uetr, msgID, instrID, e2eID, idemKey, rail, direction, status, level string, latencyMS int64, summary string, payload any, errStr string) {
+	if s.store == nil {
+		return
+	}
+	traceID := middleware.TraceIDFromContext(ctx)
+	if traceID == "" {
+		traceID = uetr
+	}
+	if idemKey == "" {
+		idemKey = middleware.IdempotencyKeyFromContext(ctx)
+	}
+	_ = s.store.SaveTouchpoint(ctx, observability.TouchpointEvent{
+		EventID:        uuid.NewString(),
+		TraceID:        traceID,
+		UETR:           uetr,
+		MsgID:          msgID,
+		InstrID:        instrID,
+		EndToEndID:     e2eID,
+		IdempotencyKey: idemKey,
+		Service:        "channel-api",
+		Touchpoint:     touchpoint,
+		Rail:           rail,
+		Direction:      direction,
+		Status:         status,
+		Level:          level,
+		LatencyMS:      latencyMS,
+		Summary:        summary,
+		Payload:        payload,
+		Error:          errStr,
+		CreatedAt:      time.Now().UTC(),
+	})
 }
 
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		middleware.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "channel-api"})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "/dashboard", http.StatusFound)
 	})
+	mux.HandleFunc("GET /dashboard", observability.ServeDashboard)
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		middleware.WriteJSON(w, http.StatusOK, map[string]string{
+			"status":       "ok",
+			"service":      "channel-api",
+			"storage_mode": s.store.StorageMode(),
+		})
+	})
+
+	// Observability API (read-only)
+	mux.HandleFunc("GET /api/v1/observability/health", s.handleObsHealth)
+	mux.HandleFunc("GET /api/v1/observability/events", s.handleObsEvents)
+	mux.HandleFunc("GET /api/v1/observability/payments", s.handleObsPayments)
+	mux.HandleFunc("GET /api/v1/observability/payments/{end_to_end_id}/flow", s.handleObsPaymentFlow)
 
 	// Outbound & Inbound Payments (pain.001 / pacs.008 / pacs.002)
 	mux.HandleFunc("POST /api/v1/payments", s.handleOutboundPain001)
@@ -79,23 +157,125 @@ func (s *Service) Handler() http.Handler {
 	return middleware.TraceAndLog("channel-api", mux)
 }
 
+// --- Observability API ---
+
+func (s *Service) handleObsHealth(w http.ResponseWriter, r *http.Request) {
+	s.statusMu.RLock()
+	rabbit := s.rabbitStatus
+	temporal := s.temporalStatus
+	s.statusMu.RUnlock()
+
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"service":         "channel-api",
+		"storage_mode":    s.store.StorageMode(),
+		"storage_detail":  s.store.StorageDetail(),
+		"rabbitmq_status": rabbit,
+		"temporal_status": temporal,
+		"table_counts":    s.store.GetTableCounts(r.Context()),
+		"timestamp":       time.Now().UTC(),
+	})
+}
+
+func (s *Service) handleObsEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 100
+	if raw := q.Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	filter := observability.EventFilter{
+		EndToEndID: q.Get("end_to_end_id"),
+		UETR:       q.Get("uetr"),
+		Service:    q.Get("service"),
+		Level:      q.Get("level"),
+		Touchpoint: q.Get("touchpoint"),
+		Limit:      limit,
+	}
+	events := s.store.ListTouchpoints(r.Context(), filter)
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"count":  len(events),
+		"events": events,
+	})
+}
+
+func (s *Service) handleObsPayments(w http.ResponseWriter, r *http.Request) {
+	payments := s.store.ListPayments(r.Context())
+	sort.Slice(payments, func(i, j int) bool {
+		return payments[i].UpdatedAt.After(payments[j].UpdatedAt)
+	})
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	if len(payments) > limit {
+		payments = payments[:limit]
+	}
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"count":    len(payments),
+		"payments": payments,
+	})
+}
+
+func (s *Service) handleObsPaymentFlow(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("end_to_end_id")
+	var matched *iso20022.CanonicalPayment
+	for _, p := range s.store.ListPayments(ctx) {
+		if p.EndToEndID == id || p.UETR == id {
+			cp := p
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		middleware.WriteError(w, http.StatusNotFound, "NFND", "payment not found for "+id)
+		return
+	}
+	byE2E := s.store.ListTouchpoints(ctx, observability.EventFilter{EndToEndID: matched.EndToEndID, Limit: 500})
+	byUETR := s.store.ListTouchpoints(ctx, observability.EventFilter{UETR: matched.UETR, Limit: 500})
+	seen := make(map[string]bool)
+	var events []observability.TouchpointEvent
+	for _, e := range append(byE2E, byUETR...) {
+		if !seen[e.EventID] {
+			seen[e.EventID] = true
+			events = append(events, e)
+		}
+	}
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].CreatedAt.Before(events[j].CreatedAt)
+	})
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"payment": matched,
+		"steps":   events,
+	})
+}
+
+// --- Outbound Payments ---
+
 func (s *Service) handleOutboundPain001(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	ctx := r.Context()
 	idemKey := middleware.IdempotencyKeyFromContext(ctx)
 
 	// 1. Check API-level Idempotency-Key cache
 	if idemKey != "" {
 		if rec, found := s.store.GetIdempotency(ctx, idemKey); found {
+			s.recordTP(ctx, "IDEMPOTENCY_CHECK", rec.UETR, rec.MsgID, "", rec.EndToEndID, idemKey, "", "OUTBOUND", "HIT", "INFO", time.Since(start).Milliseconds(), "Idempotency-Key cache hit; replaying original response", map[string]any{"status_code": rec.StatusCode}, "")
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Idempotency-Replay", "true")
 			w.WriteHeader(rec.StatusCode)
 			_, _ = w.Write(rec.Body)
 			return
 		}
+		s.recordTP(ctx, "IDEMPOTENCY_CHECK", "", "", "", "", idemKey, "", "OUTBOUND", "MISS", "DEBUG", time.Since(start).Milliseconds(), "Idempotency-Key cache miss", nil, "")
 	}
 
 	var req iso20022.Pain001Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.recordTP(ctx, "INTAKE_PAIN001", "", "", "", "", idemKey, "", "OUTBOUND", "REJECTED", "WARN", time.Since(start).Milliseconds(), "malformed pain.001 JSON payload", nil, err.Error())
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "malformed pain.001 JSON payload")
 		return
 	}
@@ -109,8 +289,18 @@ func (s *Service) handleOutboundPain001(w http.ResponseWriter, r *http.Request) 
 		req.InstrID = "INSTR-" + uuid.NewString()[:8]
 	}
 
+	// Enrich context with payment correlation IDs for downstream propagation
+	ctx = context.WithValue(ctx, middleware.ContextKeyTraceID, req.UETR)
+	ctx = context.WithValue(ctx, middleware.ContextKeyUETR, req.UETR)
+	ctx = context.WithValue(ctx, middleware.ContextKeyMsgID, req.MsgID)
+	ctx = context.WithValue(ctx, middleware.ContextKeyInstrID, req.InstrID)
+	ctx = context.WithValue(ctx, middleware.ContextKeyEndToEndID, req.EndToEndID)
+
+	s.recordTP(ctx, "INTAKE_PAIN001", req.UETR, req.MsgID, req.InstrID, req.EndToEndID, idemKey, string(req.PreferredRail), "OUTBOUND", "OK", "DEBUG", time.Since(start).Milliseconds(), "pain.001 received", map[string]any{"amount": req.Amount, "currency": req.Currency, "debtor": req.Debtor.AccountNumber, "creditor": req.Creditor.AccountNumber}, "")
+
 	// 2. Check ISO 20022 MsgId / EndToEndId / UETR deduplication (BR-004)
 	if dup, found := s.store.FindDuplicatePayment(ctx, req.MsgID, req.EndToEndID, req.UETR); found {
+		s.recordTP(ctx, "IDEMPOTENCY_CHECK", dup.UETR, dup.MsgID, dup.InstrID, dup.EndToEndID, idemKey, string(dup.Rail), "OUTBOUND", "HIT", "INFO", time.Since(start).Milliseconds(), "Duplicate payment detected by MsgId/EndToEndId/UETR", map[string]any{"status": dup.Status}, "")
 		resp := map[string]any{"duplicate": true, "payment": dup}
 		b, _ := json.Marshal(resp)
 		if idemKey != "" {
@@ -137,14 +327,21 @@ func (s *Service) handleOutboundPain001(w http.ResponseWriter, r *http.Request) 
 
 	// Validate canonical schema rules (BR-003)
 	if err := iso20022.ValidateCanonicalPayment(p); err != nil {
+		s.recordTP(ctx, "SCHEMA_VALIDATION", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.PreferredRail), "OUTBOUND", "REJECTED", "WARN", time.Since(start).Milliseconds(), "canonical schema validation failed", nil, err.Error())
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, err.Error())
 		return
 	}
+	s.recordTP(ctx, "SCHEMA_VALIDATION", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.PreferredRail), "OUTBOUND", "PASS", "DEBUG", 0, "canonical schema validated", nil, "")
 
 	simHeaders := map[string]string{
-		"X-Trace-ID":        p.UETR,
+		"X-Trace-ID":         p.UETR,
+		"X-UETR":             p.UETR,
+		"X-Msg-Id":           p.MsgID,
+		"X-Instr-Id":         p.InstrID,
+		"X-End-To-End-Id":    p.EndToEndID,
+		"Idempotency-Key":    idemKey,
 		"X-Simulate-Network": r.Header.Get("X-Simulate-Network"),
-		"X-Simulate-Error":  r.Header.Get("X-Simulate-Error"),
+		"X-Simulate-Error":   r.Header.Get("X-Simulate-Error"),
 	}
 
 	p = s.executeOutboundSaga(ctx, p, simHeaders)
@@ -161,13 +358,17 @@ func (s *Service) handleOutboundPain001(w http.ResponseWriter, r *http.Request) 
 			Operation: "OUTBOUND_PAIN001", StatusCode: statusCode, Body: b,
 		})
 	}
+	s.recordTP(ctx, "FINAL_RESPONSE", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", string(p.Status), "INFO", time.Since(start).Milliseconds(), "Returning HTTP response to channel caller", map[string]any{"http_status": statusCode, "reason_code": p.ReasonCode}, p.ReasonDetail)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_, _ = w.Write(b)
 }
 
 func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalPayment, headers map[string]string) iso20022.CanonicalPayment {
+	idemKey := middleware.IdempotencyKeyFromContext(ctx)
+
 	// Step 1: Enrichment & smart rail routing
+	stepStart := time.Now()
 	enrichRes, err := s.clients.Enrich(ctx, enrichment.EnrichRequest{
 		UETR: p.UETR, Amount: p.Amount, Currency: p.Currency,
 		DebtorAccount: p.Debtor.AccountNumber, CreditorRTN: p.Creditor.RoutingNumber,
@@ -178,6 +379,7 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.Status = iso20022.StatusFailed
 		p.ReasonDetail = err.Error()
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_ENRICH", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, "", "OUTBOUND", "ERROR", "ERROR", time.Since(stepStart).Milliseconds(), "enrichment call failed", nil, err.Error())
 		return p
 	}
 	if !enrichRes.Approved {
@@ -185,11 +387,14 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.ReasonCode = enrichRes.ReasonCode
 		p.ReasonDetail = enrichRes.ReasonDetail
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_ENRICH", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, "", "OUTBOUND", "REJECTED", "WARN", time.Since(stepStart).Milliseconds(), enrichRes.ReasonDetail, enrichRes, "")
 		return p
 	}
 	p.Rail = enrichRes.SelectedRail
+	s.recordTP(ctx, "ORCH_ENRICH", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "OK", "DEBUG", time.Since(stepStart).Milliseconds(), "rail selected: "+string(p.Rail), map[string]any{"rail": p.Rail, "institution": enrichRes.InstitutionName, "tier": enrichRes.Tier}, "")
 
 	// Step 2: OFAC/AML/Fraud screening
+	stepStart = time.Now()
 	screenRes, err := s.clients.Screen(ctx, screening.ScreenRequest{
 		UETR: p.UETR, Direction: string(iso20022.DirectionOutbound), Rail: string(p.Rail),
 		Amount: p.Amount, DebtorName: p.Debtor.Name, CreditorName: p.Creditor.Name, Remittance: p.RemittanceInfo,
@@ -198,6 +403,7 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.Status = iso20022.StatusFailed
 		p.ReasonDetail = err.Error()
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_SCREEN", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "ERROR", "ERROR", time.Since(stepStart).Milliseconds(), "screening call failed", nil, err.Error())
 		return p
 	}
 	if screenRes.Decision == "BLOCK_HIT" {
@@ -205,6 +411,7 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.ReasonCode = screenRes.ReasonCode
 		p.ReasonDetail = screenRes.Detail
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_SCREEN", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "REJECTED", "WARN", time.Since(stepStart).Milliseconds(), screenRes.Detail, screenRes, "")
 		return p
 	}
 	if screenRes.Decision == "REVIEW_HOLD" {
@@ -212,10 +419,13 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.ReasonCode = screenRes.ReasonCode
 		p.ReasonDetail = screenRes.Detail
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_SCREEN", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "HOLD", "WARN", time.Since(stepStart).Milliseconds(), screenRes.Detail, screenRes, "")
 		return p
 	}
+	s.recordTP(ctx, "ORCH_SCREEN", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "PASS", "DEBUG", time.Since(stepStart).Milliseconds(), "screening passed", map[string]any{"fraud_score": screenRes.FraudScore}, "")
 
 	// Step 3: Atomic memo-hold
+	stepStart = time.Now()
 	holdRes, err := s.clients.MemoHold(ctx, ledger.PostingRequest{
 		IdempotencyKey: p.UETR, UETR: p.UETR, Rail: string(p.Rail),
 		AccountID: p.Debtor.AccountNumber, Amount: p.Amount, Currency: p.Currency,
@@ -229,19 +439,22 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 			p.ReasonDetail = holdRes.ReasonDetail
 		}
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "ORCH_MEMO_HOLD", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "REJECTED", "WARN", time.Since(stepStart).Milliseconds(), p.ReasonDetail, holdRes, "")
 		return p
 	}
 	p.Status = iso20022.StatusMemoHeld
 	p.RawXML, _ = iso20022.MarshalPacs008XML(p)
 	_ = s.store.SavePayment(ctx, p)
+	s.recordTP(ctx, "DB_PERSIST", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "OK", "DEBUG", time.Since(stepStart).Milliseconds(), "payment persisted as MEMO_HELD ("+s.store.StorageMode()+")", map[string]any{"status": p.Status, "storage": s.store.StorageMode()}, "")
 
 	// Step 4: Send pacs.008 (NO blind retry on timeout!)
+	stepStart = time.Now()
 	pacs002, sendErr := s.clients.SendPacs008(ctx, p, headers)
 	if sendErr != nil {
 		if errors.Is(sendErr, clients.ErrGatewayTimeout) {
 			p.Status = iso20022.StatusPendingInvestigation
 			_ = s.store.SavePayment(ctx, p)
-			// Automated pacs.028 inquiry
+			s.recordTP(ctx, "ORCH_SEND_PACS008", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "TIMEOUT", "WARN", time.Since(stepStart).Milliseconds(), "gateway timeout; initiating pacs.028 inquiry (no blind retry)", nil, sendErr.Error())
 			resolved := false
 			for attempt := 0; attempt < 3; attempt++ {
 				inq, iErr := s.clients.SendPacs028(ctx, iso20022.Pacs028Request{
@@ -251,16 +464,17 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 				if iErr == nil {
 					pacs002 = inq
 					resolved = true
+					s.recordTP(ctx, "ORCH_PACS028_RESOLVED", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", string(inq.TxStatus), "INFO", 0, "pacs.028 resolved timeout status", inq, "")
 					break
 				}
 			}
 			if !resolved {
 				p.Status = iso20022.StatusEscalatedOps
 				_ = s.store.SavePayment(ctx, p)
+				s.recordTP(ctx, "ORCH_ESCALATED_OPS", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "ERROR", "ERROR", 0, "pacs.028 unresolved after 3 attempts; escalated to ops", nil, "")
 				return p
 			}
 		} else {
-			// Saga compensation: release hold
 			_, _ = s.clients.ReleaseHold(ctx, ledger.PostingRequest{
 				IdempotencyKey: p.UETR, UETR: p.UETR, Rail: string(p.Rail),
 				AccountID: p.Debtor.AccountNumber, Amount: p.Amount, Currency: p.Currency,
@@ -268,11 +482,13 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 			p.Status = iso20022.StatusFailed
 			p.ReasonDetail = sendErr.Error()
 			_ = s.store.SavePayment(ctx, p)
+			s.recordTP(ctx, "SAGA_COMPENSATION", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "COMPENSATED", "WARN", time.Since(stepStart).Milliseconds(), "memo-hold released after gateway error", nil, sendErr.Error())
 			return p
 		}
 	}
 
 	// Step 5: Handle pacs.002 outcome
+	stepStart = time.Now()
 	if pacs002.TxStatus == iso20022.TxStatusRJCT {
 		_, _ = s.clients.ReleaseHold(ctx, ledger.PostingRequest{
 			IdempotencyKey: p.UETR, UETR: p.UETR, Rail: string(p.Rail),
@@ -281,6 +497,7 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		p.Status = iso20022.StatusRejected
 		p.ReasonCode = pacs002.ReasonCode
 		p.ReasonDetail = pacs002.AdditionalInfo
+		s.recordTP(ctx, "SAGA_COMPENSATION", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "COMPENSATED", "WARN", time.Since(stepStart).Milliseconds(), "memo-hold released after pacs.002 RJCT", pacs002, "")
 	} else {
 		_, _ = s.clients.HardPost(ctx, ledger.PostingRequest{
 			IdempotencyKey: p.UETR, UETR: p.UETR, Rail: string(p.Rail),
@@ -290,6 +507,7 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		if pacs002.TxStatus == iso20022.TxStatusACWP {
 			p.Status = iso20022.StatusAcceptedWP
 		}
+		s.recordTP(ctx, "ORCH_SETTLED", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", string(p.Status), "INFO", time.Since(stepStart).Milliseconds(), "hard-post complete; payment "+string(p.Status), pacs002, "")
 	}
 	_ = s.store.SavePayment(ctx, p)
 	_ = s.store.AppendAudit(ctx, store.AuditEvent{
@@ -302,11 +520,13 @@ func (s *Service) executeOutboundSaga(ctx context.Context, p iso20022.CanonicalP
 		_ = s.broker.Publish(ctx, broker.ExchangePayments, broker.QueueNotifications, broker.Message{
 			ID: "NOTIF:" + p.UETR, RoutingKey: broker.QueueNotifications, UETR: p.UETR, Payload: b,
 		})
+		s.recordTP(ctx, "BROKER_PUBLISH", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, idemKey, string(p.Rail), "OUTBOUND", "OK", "DEBUG", 0, "notification published to "+broker.QueueNotifications, map[string]any{"exchange": broker.ExchangePayments}, "")
 	}
 	return p
 }
 
 func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	ctx := r.Context()
 	body, _ := io.ReadAll(r.Body)
 	var p iso20022.CanonicalPayment
@@ -314,6 +534,7 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(ct, "xml") || (len(body) > 0 && strings.HasPrefix(strings.TrimSpace(string(body)), "<")) {
 		parsed, err := iso20022.ParsePacs008XML(string(body))
 		if err != nil {
+			s.recordTP(ctx, "INBOUND_PACS008", "", "", "", "", "", "", "INBOUND", "REJECTED", "WARN", time.Since(start).Milliseconds(), "XML parse error", nil, err.Error())
 			middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
 				MsgID: "STS-" + uuid.NewString()[:8], TxStatus: iso20022.TxStatusRJCT,
 				ReasonCode: iso20022.ReasonInvalidFormat, AdditionalInfo: err.Error(), CreatedAt: time.Now().UTC(),
@@ -338,8 +559,15 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 		p.Direction = iso20022.DirectionInbound
 	}
 
+	ctx = context.WithValue(ctx, middleware.ContextKeyTraceID, p.UETR)
+	ctx = context.WithValue(ctx, middleware.ContextKeyUETR, p.UETR)
+	ctx = context.WithValue(ctx, middleware.ContextKeyMsgID, p.MsgID)
+	ctx = context.WithValue(ctx, middleware.ContextKeyEndToEndID, p.EndToEndID)
+	s.recordTP(ctx, "INBOUND_PACS008", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, "", string(p.Rail), "INBOUND", "OK", "DEBUG", time.Since(start).Milliseconds(), "inbound pacs.008 received", map[string]any{"amount": p.Amount, "creditor": p.Creditor.AccountNumber}, "")
+
 	// Duplicate detection on inbound (BR-004 / US-007)
 	if dup, found := s.store.FindDuplicatePayment(ctx, p.MsgID, p.EndToEndID, p.UETR); found {
+		s.recordTP(ctx, "IDEMPOTENCY_CHECK", dup.UETR, dup.MsgID, dup.InstrID, dup.EndToEndID, "", string(dup.Rail), "INBOUND", "HIT", "INFO", 0, "duplicate inbound pacs.008", nil, "")
 		txSt := iso20022.TxStatusACSC
 		if dup.Status == iso20022.StatusRejected {
 			txSt = iso20022.TxStatusRJCT
@@ -356,7 +584,7 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 	screenRes, err := s.clients.Screen(ctx, screening.ScreenRequest{
 		UETR: p.UETR, Direction: string(iso20022.DirectionInbound), Rail: string(p.Rail),
 		Amount: p.Amount, DebtorName: p.Debtor.Name, CreditorName: p.Creditor.Name, Remittance: p.RemittanceInfo,
-	}, map[string]string{"X-Trace-ID": p.UETR})
+	}, map[string]string{"X-Trace-ID": p.UETR, "X-UETR": p.UETR, "X-End-To-End-Id": p.EndToEndID})
 	if err != nil || screenRes.Decision != "PASS" {
 		reason := iso20022.ReasonRegulatoryReason
 		detail := "screening hold/block"
@@ -370,6 +598,7 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 		p.ReasonCode = reason
 		p.ReasonDetail = detail
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "INBOUND_SCREEN", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, "", string(p.Rail), "INBOUND", "REJECTED", "WARN", 0, detail, screenRes, "")
 		middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
 			MsgID: "STS-" + uuid.NewString()[:8], OriginalMsgID: p.MsgID, OriginalInstrID: p.InstrID,
 			OriginalE2EID: p.EndToEndID, OriginalUETR: p.UETR, Rail: p.Rail,
@@ -396,6 +625,7 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 		p.ReasonCode = reason
 		p.ReasonDetail = detail
 		_ = s.store.SavePayment(ctx, p)
+		s.recordTP(ctx, "INBOUND_CREDIT", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, "", string(p.Rail), "INBOUND", "REJECTED", "WARN", 0, detail, credRes, "")
 		middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
 			MsgID: "STS-" + uuid.NewString()[:8], OriginalMsgID: p.MsgID, OriginalInstrID: p.InstrID,
 			OriginalE2EID: p.EndToEndID, OriginalUETR: p.UETR, Rail: p.Rail,
@@ -416,6 +646,7 @@ func (s *Service) handleInboundPacs008(w http.ResponseWriter, r *http.Request) {
 		EventID: uuid.NewString(), UETR: p.UETR, Rail: string(p.Rail),
 		MessageType: "pacs.008", Direction: "INBOUND", Actor: "channel-api", Payload: acsc, RawXML: p.RawXML,
 	})
+	s.recordTP(ctx, "INBOUND_SETTLED", p.UETR, p.MsgID, p.InstrID, p.EndToEndID, "", string(p.Rail), "INBOUND", "SETTLED", "INFO", time.Since(start).Milliseconds(), "inbound funds credited and ACSC returned", acsc, "")
 	middleware.WriteJSON(w, http.StatusOK, acsc)
 }
 
@@ -434,6 +665,7 @@ func (s *Service) handlePacs002Callback(w http.ResponseWriter, r *http.Request) 
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "invalid pacs.002")
 		return
 	}
+	s.recordTP(r.Context(), "CALLBACK_PACS002", resp.OriginalUETR, resp.OriginalMsgID, resp.OriginalInstrID, resp.OriginalE2EID, "", string(resp.Rail), "INBOUND", string(resp.TxStatus), "INFO", 0, "pacs.002 callback acknowledged", resp, "")
 	middleware.WriteJSON(w, http.StatusOK, map[string]string{"status": "acknowledged", "uetr": resp.OriginalUETR})
 }
 
@@ -464,6 +696,7 @@ func (s *Service) handleCreateRfP(w http.ResponseWriter, r *http.Request) {
 	rfp.CreatedAt = time.Now().UTC()
 	_ = s.store.SaveRfP(r.Context(), rfp)
 	_ = s.clients.SendPain013(r.Context(), rfp)
+	s.recordTP(r.Context(), "RFP_CREATE_PAIN013", rfp.RfPID, rfp.MsgID, "", rfp.RfPID, "", string(rfp.Rail), "OUTBOUND", "OK", "INFO", 0, "pain.013 RfP created", rfp, "")
 	middleware.WriteJSON(w, http.StatusCreated, rfp)
 }
 
@@ -488,6 +721,7 @@ func (s *Service) handleRespondRfP(w http.ResponseWriter, r *http.Request) {
 		rfp.Status = "REJECTED"
 		rfp.ReasonCode = resp.ReasonCode
 		_ = s.store.SaveRfP(ctx, *rfp)
+		s.recordTP(ctx, "RFP_RESPOND_PAIN014", rfp.RfPID, "", "", rfp.RfPID, "", string(rfp.Rail), "INBOUND", "REJECTED", "INFO", 0, "RfP rejected", resp, "")
 		middleware.WriteJSON(w, http.StatusOK, rfp)
 		return
 	}
@@ -498,7 +732,6 @@ func (s *Service) handleRespondRfP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rfp.Status = "ACCEPTED"
 	}
-	// Trigger linked outbound pacs.008 (US-018)
 	p := iso20022.CanonicalPayment{
 		UETR: uuid.NewString(), MsgID: "MSG-RFP-" + uuid.NewString()[:8],
 		InstrID: "INSTR-" + uuid.NewString()[:8], EndToEndID: "E2E-" + rfp.RfPID,
@@ -508,7 +741,7 @@ func (s *Service) handleRespondRfP(w http.ResponseWriter, r *http.Request) {
 		RemittanceInfo: "RFP:" + rfp.RfPID + " " + rfp.RemittanceInfo,
 		RelatedRfPID:   rfp.RfPID, CreatedAt: time.Now().UTC(),
 	}
-	p = s.executeOutboundSaga(ctx, p, map[string]string{"X-Trace-ID": p.UETR})
+	p = s.executeOutboundSaga(ctx, p, map[string]string{"X-Trace-ID": p.UETR, "X-UETR": p.UETR, "X-End-To-End-Id": p.EndToEndID})
 	rfp.PaidAmount = payAmt
 	rfp.LinkedUETR = p.UETR
 	_ = s.store.SaveRfP(ctx, *rfp)
@@ -528,6 +761,7 @@ func (s *Service) handleCancelRfP(w http.ResponseWriter, r *http.Request) {
 	}
 	rfp.Status = "CANCELLED"
 	_ = s.store.SaveRfP(ctx, *rfp)
+	s.recordTP(ctx, "RFP_CANCEL_CAMT055", rfp.RfPID, "", "", rfp.RfPID, "", string(rfp.Rail), "OUTBOUND", "OK", "INFO", 0, "RfP cancelled", nil, "")
 	middleware.WriteJSON(w, http.StatusOK, rfp)
 }
 
@@ -577,7 +811,6 @@ func (s *Service) handleOutboundReturn(w http.ResponseWriter, r *http.Request) {
 	ret.Debtor = orig.Creditor
 	ret.Creditor = orig.Debtor
 
-	// Rail-specific reason code & amount validation (US-022, US-023)
 	if err := iso20022.ValidateReturnCode(ret.Rail, ret.ReasonCode, ret.ReturnAmount, ret.OriginalAmount); err != nil {
 		middleware.WriteError(w, http.StatusUnprocessableEntity, iso20022.ReasonInvalidFormat, err.Error())
 		return
@@ -603,6 +836,7 @@ func (s *Service) handleOutboundReturn(w http.ResponseWriter, r *http.Request) {
 	ret.Status = pacs002.TxStatus
 	ret.CreatedAt = time.Now().UTC()
 	_ = s.store.SaveReturn(ctx, ret)
+	s.recordTP(ctx, "RETURN_PACS004", ret.ReturnUETR, "", "", orig.EndToEndID, "", string(ret.Rail), "OUTBOUND", string(ret.Status), "INFO", 0, "outbound return submitted", ret, "")
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{"return": ret, "pacs002": pacs002})
 }
 
@@ -619,7 +853,6 @@ func (s *Service) handleInboundReturn(w http.ResponseWriter, r *http.Request) {
 	if ret.Currency == "" {
 		ret.Currency = "USD"
 	}
-	// Credit original sender account (US-021)
 	credRes, err := s.clients.Credit(ctx, ledger.PostingRequest{
 		IdempotencyKey: ret.ReturnUETR, UETR: ret.ReturnUETR, Rail: string(ret.Rail),
 		AccountID: ret.Creditor.AccountNumber, Amount: ret.ReturnAmount, Currency: ret.Currency,
@@ -630,12 +863,12 @@ func (s *Service) handleInboundReturn(w http.ResponseWriter, r *http.Request) {
 	}
 	ret.Status = iso20022.TxStatusACSC
 	_ = s.store.SaveReturn(ctx, ret)
-	// Close any linked open recall case (US-021)
 	if rc, found := s.store.FindOpenRecallByUETR(ctx, ret.OriginalUETR); found {
 		rc.Status = "CLOSED_ACCEPTED"
 		rc.ReturnUETR = ret.ReturnUETR
 		_ = s.store.SaveCase(ctx, *rc)
 	}
+	s.recordTP(ctx, "INBOUND_RETURN_PACS004", ret.ReturnUETR, "", "", ret.OriginalUETR, "", string(ret.Rail), "INBOUND", "SETTLED", "INFO", 0, "inbound return credited", ret, "")
 	middleware.WriteJSON(w, http.StatusOK, iso20022.Pacs002Response{
 		MsgID: "STS-" + uuid.NewString()[:8], OriginalUETR: ret.ReturnUETR, Rail: ret.Rail,
 		TxStatus: iso20022.TxStatusACSC, AdditionalInfo: "inbound return credited", CreatedAt: time.Now().UTC(),
@@ -661,6 +894,7 @@ func (s *Service) handleCreateRecall(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveCase(r.Context(), c)
 	_ = s.clients.SendCamt056(r.Context(), rec)
+	s.recordTP(r.Context(), "RECALL_CAMT056", rec.OriginalUETR, "", "", rec.CaseID, "", string(rec.Rail), "OUTBOUND", "OK", "INFO", 0, "recall case opened", c, "")
 	middleware.WriteJSON(w, http.StatusCreated, c)
 }
 
@@ -689,6 +923,7 @@ func (s *Service) handleResolveRecall(w http.ResponseWriter, r *http.Request) {
 	}
 	c.AdditionalInfo = res.Notes
 	_ = s.store.SaveCase(ctx, *c)
+	s.recordTP(ctx, "RECALL_RESOLVE_CAMT029", c.OriginalUETR, "", "", c.CaseID, "", c.Rail, "INBOUND", c.Status, "INFO", 0, "recall resolved", c, "")
 	middleware.WriteJSON(w, http.StatusOK, c)
 }
 
@@ -708,6 +943,7 @@ func (s *Service) handleCreateRFI(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveCase(r.Context(), c)
 	_ = s.clients.SendCamt026(r.Context(), rfi)
+	s.recordTP(r.Context(), "RFI_CAMT026", rfi.OriginalUETR, "", "", rfi.CaseID, "", string(rfi.Rail), "OUTBOUND", "OK", "INFO", 0, "RFI opened", c, "")
 	middleware.WriteJSON(w, http.StatusCreated, c)
 }
 
@@ -726,6 +962,7 @@ func (s *Service) handleRespondRFI(w http.ResponseWriter, r *http.Request) {
 	c.Status = "RESPONDED"
 	c.AdditionalInfo = info.AdditionalInfo
 	_ = s.store.SaveCase(ctx, *c)
+	s.recordTP(ctx, "RFI_RESPOND_CAMT028", c.OriginalUETR, "", "", c.CaseID, "", c.Rail, "INBOUND", "RESPONDED", "INFO", 0, "RFI responded", c, "")
 	middleware.WriteJSON(w, http.StatusOK, c)
 }
 
@@ -739,9 +976,11 @@ func (s *Service) handleStatusInquiry(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.clients.SendPacs028(r.Context(), req)
 	if err != nil {
+		s.recordTP(r.Context(), "STATUS_INQUIRY_PACS028", req.OriginalUETR, req.MsgID, "", "", "", string(req.Rail), "OUTBOUND", "ERROR", "WARN", 0, "pacs.028 failed", nil, err.Error())
 		middleware.WriteError(w, http.StatusNotFound, "UNKN", err.Error())
 		return
 	}
+	s.recordTP(r.Context(), "STATUS_INQUIRY_PACS028", req.OriginalUETR, req.MsgID, "", resp.OriginalE2EID, "", string(req.Rail), "OUTBOUND", string(resp.TxStatus), "INFO", 0, "pacs.028 status retrieved", resp, "")
 	middleware.WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -889,7 +1128,7 @@ func (s *Service) handleCreateDispute(w http.ResponseWriter, r *http.Request) {
 	d.CreatedAt = now
 	d.Status = "OPEN"
 	if d.Regime == "REG_E" {
-		d.StatutoryDueAt = now.Add(10 * 24 * time.Hour) // 10-business-day Reg E provisional credit window
+		d.StatutoryDueAt = now.Add(10 * 24 * time.Hour)
 	} else {
 		d.Regime = "UCC_4A"
 		d.StatutoryDueAt = now.Add(30 * 24 * time.Hour)

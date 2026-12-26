@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bank/fednow-rtp-platform/internal/config"
 	"github.com/bank/fednow-rtp-platform/internal/middleware"
+	"github.com/bank/fednow-rtp-platform/internal/observability"
 	"github.com/bank/fednow-rtp-platform/internal/store"
 	"github.com/bank/fednow-rtp-platform/pkg/iso20022"
 )
@@ -52,7 +54,9 @@ func NewService(cfg config.Config, st store.Store) *Service {
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		middleware.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "enrichment-api"})
+		middleware.WriteJSON(w, http.StatusOK, map[string]string{
+			"status": "ok", "service": "enrichment-api", "storage_mode": s.store.StorageMode(),
+		})
 	})
 	mux.HandleFunc("POST /api/v1/enrich", s.handleEnrich)
 	mux.HandleFunc("GET /api/v1/prevalidate", s.handlePreValidate)
@@ -63,7 +67,7 @@ func (s *Service) Handler() http.Handler {
 }
 
 func (s *Service) handleEnrich(w http.ResponseWriter, r *http.Request) {
-	// Deterministic fault injection hook for retry/backoff tests
+	start := time.Now()
 	if r.Header.Get("X-Simulate-Error") == "500" {
 		middleware.WriteError(w, http.StatusInternalServerError, "TECH", "simulated enrichment 500")
 		return
@@ -78,20 +82,41 @@ func (s *Service) handleEnrich(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteError(w, http.StatusBadRequest, iso20022.ReasonInvalidFormat, "invalid JSON payload")
 		return
 	}
-	// Default both healthy if omitted by simple callers
 	if !req.FedNowHealthy && !req.RTPHealthy && r.Header.Get("X-All-Rails-Down") != "true" {
 		req.FedNowHealthy = true
 		req.RTPHealthy = true
 	}
 
 	res := s.Enrich(r, req)
+	status := "OK"
+	level := "DEBUG"
+	if !res.Approved {
+		status = "REJECTED"
+		level = "WARN"
+	}
+	ctx := r.Context()
+	_ = s.store.SaveTouchpoint(ctx, observability.TouchpointEvent{
+		TraceID:        middleware.TraceIDFromContext(ctx),
+		UETR:           req.UETR,
+		MsgID:          middleware.MsgIDFromContext(ctx),
+		InstrID:        middleware.InstrIDFromContext(ctx),
+		EndToEndID:     middleware.EndToEndIDFromContext(ctx),
+		IdempotencyKey: middleware.IdempotencyKeyFromContext(ctx),
+		Service:        "enrichment-api",
+		Touchpoint:     "ENRICH_ROUTING_AND_LIMITS",
+		Rail:           string(res.SelectedRail),
+		Direction:      "OUTBOUND",
+		Status:         status,
+		Level:          level,
+		LatencyMS:      time.Since(start).Milliseconds(),
+		Summary:        fmt.Sprintf("rail=%s tier=%s approved=%v %s", res.SelectedRail, res.Tier, res.Approved, res.ReasonDetail),
+		Payload:        res,
+	})
 	middleware.WriteJSON(w, http.StatusOK, res)
 }
 
-// Enrich validates network cap, debtor tier/velocity limits, directory reachability, and selects rail.
 func (s *Service) Enrich(r *http.Request, req EnrichRequest) EnrichResponse {
 	ctx := r.Context()
-	// Network ceiling check ($10M cap for both FedNow and RTP)
 	if req.Amount <= 0 {
 		return EnrichResponse{Approved: false, ReasonCode: iso20022.ReasonAmountExceeded, ReasonDetail: "amount must be positive"}
 	}
@@ -99,7 +124,6 @@ func (s *Service) Enrich(r *http.Request, req EnrichRequest) EnrichResponse {
 		return EnrichResponse{Approved: false, ReasonCode: iso20022.ReasonAmountExceeded, ReasonDetail: fmt.Sprintf("exceeds $%.2f network cap", s.cfg.NetworkCapUSD)}
 	}
 
-	// Debtor account tier & velocity limits (US-032)
 	acct, ok := s.store.GetAccount(ctx, req.DebtorAccount)
 	if !ok {
 		return EnrichResponse{Approved: false, ReasonCode: iso20022.ReasonIncorrectAccount, ReasonDetail: "debtor account not found"}
@@ -120,7 +144,6 @@ func (s *Service) Enrich(r *http.Request, req EnrichRequest) EnrichResponse {
 		return EnrichResponse{Approved: false, ReasonCode: iso20022.ReasonAmountExceeded, ReasonDetail: fmt.Sprintf("exceeds %s daily limit $%.2f", acct.Tier, dailyLim), Tier: acct.Tier, TxLimitUSD: txLim, DailyLimitUSD: dailyLim, DailySentUSD: acct.DailySent}
 	}
 
-	// Directory reachability check (BR-023 / US-030)
 	part, ok := s.store.GetParticipant(ctx, req.CreditorRTN)
 	if !ok {
 		return EnrichResponse{Approved: false, ReasonCode: iso20022.ReasonIncorrectAgent, ReasonDetail: "creditor RTN not in participant directory"}
@@ -141,7 +164,6 @@ func (s *Service) Enrich(r *http.Request, req EnrichRequest) EnrichResponse {
 	case req.PreferredRail == iso20022.RailRTP && rtpOK:
 		selected, cost = iso20022.RailRTP, part.UnitCostRTP
 	case fedOK && rtpOK:
-		// Smart routing: pick lower unit cost, tie-break to FedNow
 		if part.UnitCostRTP > 0 && part.UnitCostRTP < part.UnitCostFedNow {
 			selected, cost = iso20022.RailRTP, part.UnitCostRTP
 		} else {
@@ -193,22 +215,14 @@ func (s *Service) handlePreValidate(w http.ResponseWriter, r *http.Request) {
 	part, ok := s.store.GetParticipant(r.Context(), rtn)
 	if !ok {
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{
-			"eligible":       false,
-			"routing_number": rtn,
-			"account":        acct,
-			"fallback_rail":  "ACH_OR_FEDWIRE",
+			"eligible": false, "routing_number": rtn, "account": acct, "fallback_rail": "ACH_OR_FEDWIRE",
 		})
 		return
 	}
 	middleware.WriteJSON(w, http.StatusOK, map[string]any{
-		"eligible":         part.FedNowEnabled || part.RTPEnabled,
-		"routing_number":   rtn,
-		"account":          acct,
-		"institution_name": part.InstitutionName,
-		"fednow_receive":   part.FedNowReceive,
-		"rtp_receive":      part.RTPReceive,
-		"fednow_rfp":       part.FedNowRfP,
-		"rtp_rfp":          part.RTPRfP,
+		"eligible": part.FedNowEnabled || part.RTPEnabled, "routing_number": rtn, "account": acct,
+		"institution_name": part.InstitutionName, "fednow_receive": part.FedNowReceive,
+		"rtp_receive": part.RTPReceive, "fednow_rfp": part.FedNowRfP, "rtp_rfp": part.RTPRfP,
 	})
 }
 
